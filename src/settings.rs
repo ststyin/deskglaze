@@ -3,7 +3,6 @@
 use crate::app::*;
 use crate::config::*;
 use crate::gfx::*;
-use crate::plugin::Ctl;
 use crate::popup::*;
 use crate::*;
 use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
@@ -15,42 +14,12 @@ const W: f32 = 520.0;
 const CX: f32 = M + SIDE;
 /// 标题行高度
 const TOP: f32 = 52.0;
-const TABS: [(&str, u32, u32); 10] = [("风格", 0xE790, 0xBF5AF2), ("布局", 0xF0E2, 0x32ADE6), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("面板", 0xE71D, 0xFF9F0A), ("图标", 0xEB9F, 0xFF375F), ("控制中心", 0xE9E9, 0x64748B), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93), ("插件", 0xEA86, 0x30B94D)];
+const TABS: [(&str, u32, u32); 9] = [("风格", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("顶栏", 0xE7F4, 0x5E5CE6), ("灵动岛", 0xE81E, 0x30B94D), ("面板", 0xE71D, 0xFF9F0A), ("图标", 0xEB9F, 0xFF375F), ("控制中心", 0xE9E9, 0x64748B), ("通知", 0xEA8F, 0xFF453A), ("系统", 0xE713, 0x8E8E93)];
+pub const ISLAND: usize = 3;
 pub const SYS: usize = 8;
-pub const PLUG: usize = 9;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const CLOCKS: [&str; 6] = ["M月d日 ddd  HH:mm", "ddd HH:mm", "HH:mm", "tth:mm", "yyyy-MM-dd HH:mm", "M/d ddd tth:mm"];
 const APP_KEYS: [(&str, &str); 4] = [("关闭", ""), ("Alt+空格", "alt+space"), ("Ctrl+`", "ctrl+`"), ("Ctrl+Alt+空格", "ctrl+alt+space")];
-
-/// bar 是顶栏的 (材质, 底色浓度)：1 毛玻璃 3 透明 4 纯色
-struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool, /** 图标配色、顶栏胶囊 */ look: u8, pill: u8, /** 配色 */ pal: u8 }
-const PRESETS: [Preset; 15] = [
-    Preset { name: "液态玻璃", note: "macOS 27", style: LIQUID, alpha: 0.24, blur: 1.0, radius: 0.38, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "清透玻璃", note: "macOS 26", style: LIQUID, alpha: 0.06, blur: 0.55, radius: 0.42, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "毛玻璃", note: "macOS 11–15", style: FROST, alpha: 0.42, blur: 1.0, radius: 0.30, margin: 6.0, bar: (1, 0.35), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "经典", note: "OS X 10.10", style: FROST, alpha: 0.62, blur: 1.0, radius: 0.07, margin: 0.0, bar: (1, 0.80), tile: false, look: 0, pill: 0, pal: 0 },
-    Preset { name: "透明", note: "只留图标", style: CLEAR, alpha: 0.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "纯色", note: "最省资源", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "胶囊", note: "Hyprland、GNOME 扩展", style: FROST, alpha: 0.50, blur: 1.0, radius: 0.50, margin: 9.0, bar: (3, 0.0), tile: true, look: 0, pill: 1, pal: 0 },
-    Preset { name: "染色", note: "图标跟随强调色", style: LIQUID, alpha: 0.14, blur: 1.0, radius: 0.40, margin: 7.0, bar: (3, 0.0), tile: true, look: 2, pill: 0, pal: 0 },
-    Preset { name: "黑白", note: "专注，不抢眼", style: FROST, alpha: 0.70, blur: 1.0, radius: 0.24, margin: 6.0, bar: (1, 0.70), tile: true, look: 1, pill: 0, pal: 0 },
-    Preset { name: "北欧", note: "Nord 冷灰蓝", style: FROST, alpha: 0.72, blur: 1.0, radius: 0.30, margin: 7.0, bar: (1, 0.72), tile: true, look: 0, pill: 0, pal: 1 },
-    Preset { name: "摩卡", note: "Catppuccin", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.36, margin: 8.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 2 },
-    Preset { name: "德古拉", note: "Dracula", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.20, margin: 6.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 3 },
-    Preset { name: "东京之夜", note: "Tokyo Night 胶囊", style: FROST, alpha: 0.64, blur: 1.0, radius: 0.46, margin: 9.0, bar: (3, 0.0), tile: true, look: 0, pill: 1, pal: 5 },
-    Preset { name: "樱花", note: "柔和粉色玻璃", style: LIQUID, alpha: 0.42, blur: 1.0, radius: 0.48, margin: 8.0, bar: (1, 0.50), tile: true, look: 0, pill: 0, pal: 10 },
-    Preset { name: "午夜", note: "OLED 纯黑", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.28, margin: 5.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 11 },
-];
-impl Preset {
-    /// 顶栏始终贴边、满宽，与 macOS 一致
-    fn put(&self, o: &mut Opts) {
-        (o.style, o.alpha, o.blur, o.radius, o.margin, o.tile) = (self.style, self.alpha, self.blur, self.radius, self.margin, self.tile);
-        (o.icon_look, o.bar_pill) = (self.look, self.pill);
-        if o.palette != self.pal { o.set_pal(self.pal); }
-        ((o.bar_style, o.bar_alpha), o.bar_gap, o.bar_radius, o.bar_w) = (self.bar, 0.0, 0.0, 100.0);
-    }
-    fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n == *o }
-}
 
 /// 设置里的卡片、按钮：比面板的更实，加一圈细边，分组才看得清
 fn plate(g: &Gfx, r: R, rad: f32) {
@@ -287,43 +256,28 @@ impl App {
             hits.push((r, Act::Tab(i)));
         }
 
-        // 标题；插件子页面多一个返回按钮
-        let page = p.page.as_ref().and_then(|id| self.plugins.list.iter().find(|x| x.id == *id));
-        let store = p.page.as_deref() == Some(crate::store::PAGE);
-        let mut tx = CX + 24.0;
-        if page.is_some() || store {
-            let b = R::new(CX + 16.0, M + 11.0, 30.0, 28.0);
-            g.fill(b, 14.0, g.track());
-            if b.has(p.mouse.0, p.mouse.1) { g.fill(b, 14.0, g.hover()); }
-            g.glyph(0xE76B, b, 11.0, g.fg());
-            hits.push((b, Act::PlugPage(String::new())));
-            tx = CX + 58.0;
-        }
-        g.text(page.map(|x| x.name.as_str()).unwrap_or(if store { "在线安装" } else { TABS[p.tab].0 }), R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
+        g.text(TABS[p.tab].0, R::new(CX + 24.0, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
 
         let (top, bot) = (M + TOP, M + h - 1.0);
         if g.dry.get() { self.tall.borrow_mut().clear(); }
         // 换页时新内容淡入，同时往上靠一点
-        let k = if g.dry.get() { 1.0 } else { self.glide.page(&format!("{}/{}", p.tab, p.page.as_deref().unwrap_or(""))) };
+        let k = if g.dry.get() { 1.0 } else { self.glide.page(&format!("{}", p.tab)) };
         let drop = (1.0 - k) * 10.0;
         let view = R::new(CX, top, W, bot - top);
         if !g.dry.get() && (k < 1.0 || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, W, bot - top + 3.0)); }
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let mut r = Rows { g, hits, m: p.mouse, y: top - p.scroll + drop, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide };
-        match (p.tab, page) {
-            (_, Some(x)) => self.page_plug(&mut r, x, p),
-            _ if store => self.page_store(&mut r, p),
-            (0, _) => self.tab_style(&mut r),
-            (1, _) => self.tab_layout(&mut r),
-            (2, _) => self.tab_dock(&mut r),
-            (3, _) => self.tab_bar(&mut r),
-            (4, _) => self.tab_panel(&mut r),
-            (5, _) => self.tab_icons(&mut r),
-            (6, _) => self.tab_control(&mut r),
-            (7, _) => self.tab_note(&mut r),
-            (8, _) => self.tab_sys(&mut r),
-            _ => self.tab_plug(&mut r),
+        match p.tab {
+            0 => self.tab_style(&mut r),
+            1 => self.tab_dock(&mut r),
+            2 => self.tab_bar(&mut r),
+            3 => self.tab_island(&mut r, p),
+            4 => self.tab_panel(&mut r),
+            5 => self.tab_icons(&mut r),
+            6 => self.tab_control(&mut r),
+            7 => self.tab_note(&mut r),
+            _ => self.tab_sys(&mut r),
         }
         r.end();
         let max = (r.y - drop + p.scroll - bot + 14.0).max(0.0);
@@ -350,23 +304,10 @@ impl App {
 
     fn tab_style(&self, r: &mut Rows) {
         let g = r.g;
-        let cw = (W - 36.0 - 24.0) / 3.0;
-        for (i, p) in PRESETS.iter().enumerate() {
-            let q = R::new(CX + 18.0 + (i % 3) as f32 * (cw + 12.0), r.y + 4.0 + (i / 3) as f32 * 142.0, cw, 132.0);
-            let b = R::new(q.x, q.y, cw, 92.0);
-            self.sample(g, b, p);
-            let on = p.on(&self.cfg.o);
-            g.text(p.name, R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
-            g.text(p.note, R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
-            g.stroke(b.inset(0.4), 11.6, rgba(0, 0.12), 0.8);
-            if on || r.over(q) { g.stroke(b.inset(-2.5), 14.0, if on { g.accent } else { g.track() }, 2.4); }
-            r.hit(q, Act::Preset(i));
-        }
-        r.y += 4.0 + PRESETS.len().div_ceil(3) as f32 * 142.0;
         r.head("配色");
-        let sw = (W - 36.0 - 30.0) / 4.0;
+        let sw = (W - 36.0 - 10.0) / 2.0;
         for (i, p) in crate::config::PALS.iter().enumerate() {
-            let q = R::new(CX + 18.0 + (i % 4) as f32 * (sw + 10.0), r.y + (i / 4) as f32 * 44.0, sw, 36.0);
+            let q = R::new(CX + 18.0 + i as f32 * (sw + 10.0), r.y, sw, 36.0);
             let (bg, fg) = if g.dark { p.dark } else { p.light };
             g.fill(q, 10.0, rgba(bg, 1.0));
             g.stroke(q.inset(0.5), 9.5, g.line(), 1.0);
@@ -376,7 +317,7 @@ impl App {
             if on || r.over(q) { g.stroke(q.inset(-2.0), 12.0, if on { g.accent } else { g.track() }, 2.0); }
             r.hit(q, Act::Pick("palette", i as u8));
         }
-        r.y += 3.0 * 44.0;
+        r.y += 44.0;
         r.head("外观");
         r.pick("模式", "theme", &["跟随系统", "浅色", "深色", "夜间自动"]);
         let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
@@ -410,30 +351,51 @@ impl App {
             if have.is_some() { let c = g.accent; r.btn(R::new(Rows::R - 134.0, r.y + 6.0, 64.0, 26.0), "套用", c, Act::Slot(i, false)); }
             r.y += 38.0;
         }
-        if self.undo.is_some() { r.btns(vec![("恢复到套用之前", g.accent, Act::Layout(usize::MAX))]); }
-        r.note("把现在的全部设置（风格、布局、固定的应用、插件）存成方案，随时切换");
+        if self.undo.is_some() { r.btns(vec![("恢复到套用之前", g.accent, Act::Undo)]); }
+        r.note("把现在的全部设置存成方案，随时切换");
     }
 
-    fn tab_layout(&self, r: &mut Rows) {
-        use crate::layout::LAYOUTS;
-        let g = r.g;
-        let cw = (W - 36.0 - 24.0) / 3.0;
-        for (i, p) in LAYOUTS.iter().enumerate() {
-            let q = R::new(CX + 18.0 + (i % 3) as f32 * (cw + 12.0), r.y + 4.0 + (i / 3) as f32 * 142.0, cw, 132.0);
-            let b = R::new(q.x, q.y, cw, 92.0);
-            if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top { p.sample(g, b); }
-            // 裁剪区被小样改过，恢复
-            let on = p.on(&self.cfg);
-            g.text(p.name, R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
-            g.text(p.note, R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
-            g.stroke(b.inset(0.4), 11.6, rgba(0, 0.12), 0.8);
-            if on || r.over(q) { g.stroke(b.inset(-2.5), 12.0, if on { g.accent } else { g.track() }, 2.4); }
-            r.hit(q, Act::Layout(i));
+    fn tab_island(&self, r: &mut Rows, p: &Popup) {
+        r.y += 4.0;
+        r.flip("显示灵动岛", "island");
+        if !self.cfg.island { return; }
+        r.head("外观与交互");
+        r.pick("形状", "isle_shape", &["贴边刘海", "悬浮胶囊"]);
+        r.pick("融入顶栏", "isle_blend", &["自动", "独立深色", "总是融入"]);
+        r.pick("底色", "isle_look", &["纯黑", "半透明", "跟随封面"]);
+        r.pick("展开宽度", "isle_size", &["默认", "较宽", "较窄"]);
+        r.switch("点击展开", "关闭时鼠标停在岛上自动展开", self.cfg.isle_press, Act::Toggle("isle_press"));
+        r.flip("展开回弹动画", "isle_bounce");
+        r.head("空闲时显示");
+        r.switch("平常也显示", "关闭后空闲时只留屏幕上沿一条细线", self.cfg.isle_idle, Act::Toggle("isle_idle"));
+        if self.cfg.isle_idle {
+            let slots = ["无", "时钟", "日期", "天气", "CPU", "内存", "电量"];
+            r.cycle("左侧内容", "isle_left", &slots);
+            r.cycle("右侧内容", "isle_right", &slots);
+            if self.cfg.isle_left == 3 || self.cfg.isle_right == 3 {
+                r.field("天气城市", &self.cfg.isle_city, p.focus == Some("isle_city"), Act::Focus("isle_city"));
+                r.note("按回车或点别处保存，天气数据来自 Open-Meteo");
+            }
         }
-        r.y += LAYOUTS.len().div_ceil(3) as f32 * 142.0 + 6.0;
-        if self.undo.is_some() { r.btns(vec![("恢复到换布局之前", g.accent, Act::Layout(usize::MAX))]); }
-        r.note("只改变位置、大小和应用面板样式，材质、颜色和固定的应用不变");
-        r.note("换好后可在 Dock、顶栏、面板页继续细调");
+        r.head("正在播放");
+        r.pick("胶囊显示", "isle_show", &["实时歌词", "歌名与歌手", "仅歌名"]);
+        r.pick("展开歌词行数", "isle_lines", &["0 行", "1 行", "2 行", "3 行", "4 行", "5 行"]);
+        r.flip("专辑封面", "isle_cover");
+        r.flip("跳动音柱", "isle_anim");
+        r.flip("联网匹配歌词", "isle_lyrics");
+        r.head("提示与记录");
+        r.flip("音量调节", "isle_volume");
+        r.flip("电源与充电", "isle_power");
+        r.flip("低电量提醒", "isle_low");
+        r.flip("切换音频输出", "isle_device");
+        r.flip("网络状态变化", "isle_net");
+        r.flip("大写锁定开关", "isle_lock");
+        r.flip("勿扰开关提示", "isle_dnd");
+        r.flip("麦克风与摄像头使用中", "isle_mic");
+        r.flip("应用进度（下载与安装）", "isle_jobs");
+        r.flip("系统通知并入灵动岛", "isle_note");
+        r.flip("复制网址快捷打开", "isle_clip");
+        r.flip("剪贴板历史", "isle_hist");
     }
 
     fn tab_icons(&self, r: &mut Rows) {
@@ -494,36 +456,6 @@ impl App {
         r.note("「电池」「正在播放」「显示器亮度」只在有电池、有内容或显示器支持时出现");
     }
 
-    /// 风格小样：一小块带顶栏和 Dock 的桌面
-    fn sample(&self, g: &Gfx, b: R, p: &Preset) {
-        g.wash(b, 12.0, &[0x1D3B8B, 0x2F5FBA, 0x5B92DD, 0xA9CCF2].map(|c| rgba(c, 1.0)));
-        g.clip(Some(b));
-        g.circle(b.x + b.w * 0.30, b.y + 66.0, 22.0, rgba(0xFF8FB5, 0.62));
-        g.circle(b.x + b.w * 0.74, b.y + 58.0, 17.0, rgba(0xFFD27A, 0.70));
-        let (bg, fg) = { let p = &crate::config::PALS[p.pal as usize]; if g.dark { p.dark } else { p.light } };
-        let base = |a: f32| rgba(bg, a);
-        // 顶栏
-        if p.bar.0 != 3 {
-            g.clip(Some(R::new(b.x, b.y, b.w, 11.0)));
-            g.fill(b, 12.0, base(if p.bar.0 == 4 { 1.0 } else { p.bar.1 + 0.15 }));
-            g.clip(None);
-        }
-        if p.pill > 0 { for (x, w) in [(5.0, 52.0), (b.w - 45.0, 40.0)] { g.fill(R::new(b.x + x, b.y + 2.0, w, 8.0), 4.0, rgba(0x1E1E20, 0.55)); } }
-        let ink = if p.pal > 0 && p.bar.0 != 3 { rgba(fg, 0.95) } else if p.bar.0 == 3 || g.dark { rgba(0xFFFFFF, 0.95) } else { rgba(0, 0.75) };
-        for (x, w) in [(9.0, 4.0), (17.0, 12.0), (33.0, 8.0), (45.0, 8.0), (b.w - 41.0, 5.0), (b.w - 32.0, 5.0), (b.w - 23.0, 14.0)] { g.fill(R::new(b.x + x, b.y + 4.2, w, 3.0), 1.5, ink); }
-        // Dock
-        let d = R::new(b.x + 18.0, b.y + b.h - 30.0 - p.margin * 0.6, b.w - 36.0, 25.0 + if p.margin == 0.0 { 5.0 } else { 0.0 });
-        let rad = 25.0 * p.radius;
-        if p.style != CLEAR { g.fill(d, rad, base(if p.style == SOLID { 1.0 } else { p.alpha + 0.12 })); }
-        match p.style { LIQUID => g.liquid(d, rad), FROST => g.stroke(d.inset(0.4), rad, rgba(0xFFFFFF, if g.dark { 0.2 } else { 0.5 }), 0.7), _ => {} }
-        for (k, c) in [0x0A84FF, 0x30D158, 0xFF9F0A, 0xBF5AF2, 0xFF453A].into_iter().enumerate() {
-            let q = R::new(d.x + d.w / 2.0 - 47.0 + k as f32 * 19.5, d.y + 4.5, 16.0, 16.0);
-            let c = match p.look { 1 => [0x5A5A5C, 0x8E8E90, 0xB4B4B6, 0x6E6E70, 0x9A9A9C][k], 2 => [0x0A84FF, 0x4AA5FF, 0x0866C6, 0x7CBEFF, 0x0A74E0][k], _ => c };
-            if p.tile || k % 2 == 0 { g.fill(q, 4.6, rgba(c, 1.0)); } else { g.circle(q.x + 8.0, q.y + 8.0, 8.0, rgba(c, 1.0)); }
-        }
-        g.clip(None);
-    }
-
     fn tab_dock(&self, r: &mut Rows) {
         r.y += 4.0;
         r.flip("显示 Dock", "dock");
@@ -577,8 +509,8 @@ impl App {
         r.pick("窗口最大化时", "bar_max", &["不变", "加深", "跟随窗口颜色", "黑色"]);
         r.note("透明时，文字按壁纸明暗自动变为黑色或白色。「不变」与 macOS 相同");
         r.head("当前用户");
-        r.switch("在左上角显示登录的用户", "点一下可以锁屏、注销、关机", self.cfg.zone_of(12) < 3, Act::Toggle("user"));
-        if self.cfg.zone_of(12) < 3 { r.pick("显示", "bar_user", &["头像和名称", "只有头像", "只有名称"]); }
+        r.switch("在左上角显示登录的用户", "点一下可以锁屏、注销、关机", self.cfg.in_zones("user"), Act::Toggle("user"));
+        if self.cfg.in_zones("user") { r.pick("显示", "bar_user", &["头像和名称", "只有头像", "只有名称"]); }
         r.head("操作");
         r.pick("滚轮", "bar_wheel", &["调音量", "切换虚拟桌面", "无"]);
         r.pick("双击空白处", "bar_dbl", &["无", "最大化或还原", "应用面板", "显示桌面"]);
@@ -714,7 +646,6 @@ impl App {
     }
 
     fn tab_sys(&self, r: &mut Rows) {
-        self.sec_update(r);
         r.head("系统");
         r.flip("隐藏系统任务栏", "hide_taskbar");
         r.flip("接管托盘图标", "tray_host");
@@ -742,203 +673,7 @@ impl App {
         let ini = dir().join("config.ini").to_string_lossy().to_string();
         r.btns(vec![("编辑配置文件", fg, Act::Launch("notepad.exe".into(), format!("\"{ini}\""))), ("重新载入", fg, Act::Reload)]);
         r.btns(vec![("退出并恢复系统任务栏", red, Act::Quit)]);
-        r.note(&format!("当前占用私有内存 {} MB", crate::plugin::private_bytes() >> 20));
-    }
-
-    /// 在线更新，见 update.rs
-    fn sec_update(&self, r: &mut Rows) {
-        let u = crate::update::UP.lock().unwrap();
-        let (state, btns, news) = u.view();
-        let (fg, hot) = (r.g.fg(), r.g.accent);
-        r.head("更新");
-        r.switch("自动检查更新", "每天查一次 GitHub 上的新版本，点了才会下载和安装", self.cfg.update, Act::Toggle("update"));
-        r.end();
-        for t in &state { r.note(t); }
-        r.btns(btns.iter().map(|b| (b.0.as_str(), if b.1 { hot } else { fg }, b.2.clone())).collect());
-        for t in news { r.note(&format!("· {t}")); }
-    }
-
-    fn tab_plug(&self, r: &mut Rows) {
-        let g = r.g;
-        r.y += 4.0;
-        r.btns(vec![("在线安装", g.accent, Act::PlugPage(crate::store::PAGE.into())), ("打开插件文件夹", g.fg(), Act::PlugDir), ("重新载入", g.fg(), Act::PlugReload)]);
-        for (w, t) in [(plugin::Place::Bar, "顶栏"), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, "灵动岛")] {
-            let v: Vec<_> = self.plugins.list.iter().filter(|p| p.place == w).collect();
-            if v.is_empty() { continue; }
-            r.head(t);
-            for p in v {
-                let sub = if !p.err.is_empty() { p.err.clone() } else if p.run.is_empty() { p.desc.clone() } else { format!("{} · 运行 {}", p.desc, p.run) };
-                let q = R::new(Rows::R - 78.0, r.y + 11.0, 28.0, 28.0);
-                r.switch(&p.name, if sub.is_empty() { "无说明" } else { &sub }, p.on, Act::Plug(p.id.clone()));
-                if !p.fields.is_empty() {
-                    if r.over(q) { g.fill(q, 14.0, g.hover()); }
-                    g.glyph(0xE713, q, 14.0, g.fg2());
-                    r.hit(q, Act::PlugPage(p.id.clone()));
-                }
-            }
-        }
-        if self.plugins.list.is_empty() { r.note("还没有插件。点「在线安装」挑选：灵动岛、网速、系统监视、音乐歌词等"); }
-        r.note("插件会运行其中写明的命令，只启用信任的插件。每次运行限内存、限 CPU、限时长");
-    }
-
-    /// 单个插件的设置：内容由它的 plugin.ini 中 set= 行声明
-    fn page_plug(&self, r: &mut Rows, x: &plugin::Plugin, p: &Popup) {
-        r.y += 4.0;
-        r.switch("启用", if x.desc.is_empty() { "无说明" } else { &x.desc }, x.on, Act::Plug(x.id.clone()));
-        r.end();
-        for f in &x.fields {
-            let v = self.cfg.val(&x.id, &f.key).unwrap_or(&f.def);
-            let k = f.key.clone();
-            match &f.ctl {
-                Ctl::Switch => r.switch(&f.name, "", v == "1", Act::PlugSet(k, if v == "1" { "0" } else { "1" }.into())),
-                Ctl::Slider { lo, hi, unit, .. } => { let n = v.parse().unwrap_or(*lo); r.slide_at(&f.name, (n - lo) / (hi - lo), &format!("{n} {unit}"), Act::PlugSlide(k)); }
-                Ctl::Choice(c) => r.seg(&f.name, Rows::L, &c.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), c.iter().position(|c| c.1 == v), |i| Act::PlugSet(k.clone(), c[i].1.clone())),
-                Ctl::Color => {
-                    let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
-                    r.dots(&f.name, &cs, u32::from_str_radix(v.trim_start_matches('#'), 16).ok(), |c| Act::PlugSet(k.clone(), c.map(|c| format!("#{c:06X}")).unwrap_or_default()));
-                }
-                Ctl::Text => r.field(&f.name, v, p.focus.as_ref() == Some(&k), Act::PlugFocus(k)),
-            }
-        }
-        r.end();
-        if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note("按回车或点别处保存"); }
-        if !x.err.is_empty() { r.note(&x.err); }
-        r.btns(vec![("恢复默认", r.g.fg(), Act::PlugReset), ("打开插件文件夹", r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), ("卸载", rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
-        r.note("卸载后移到 %APPDATA%\\DeskGlaze\\plugins-old，需要时可以找回");
-    }
-
-    /// 在线安装：清单、下载源
-    fn page_store(&self, r: &mut Rows, p: &Popup) {
-        use crate::store::{self, Have};
-        let g = r.g;
-        let s = store::SHOP.lock().unwrap();
-        r.y += 4.0;
-        let src = self.store_src();
-        r.seg("下载源", Rows::L - 70.0, &store::SOURCES, Some(src), |i| Act::PlugSet("source".into(), i.to_string()));
-        if src == 5 { r.field("加速地址", self.cfg.val(store::PAGE, "url").unwrap_or(""), p.focus.as_deref() == Some("url"), Act::PlugFocus("url".into())); }
-        r.note(match src {
-            1 => "直接从 GitHub 下载，不通时换 jsDelivr",
-            3 => "经 gh-proxy.com 下载，不通时换官方源",
-            4 => "经 ghproxy.net 下载，不通时换官方源",
-            5 => "填 https:// 开头的加速地址，会拼在 GitHub 文件地址前面",
-            2 => "从 jsDelivr 下载，不通时换 GitHub",
-            _ => "先试 jsDelivr 和 GitHub，都不通再走加速站",
-        });
-        if !s.err.is_empty() { r.note(&s.err); }
-        if s.late && !s.loading && s.err.is_empty() { r.note("连不上 GitHub，列表来自 jsDelivr 的缓存，可能不是最新"); }
-        if s.list.is_empty() { r.note(if s.loading { "正在取插件清单…" } else if s.err.is_empty() { "还没有可以安装的插件" } else { "" }); }
-        r.end();
-        // 搜索框和分类
-        if !s.list.is_empty() {
-            let on = p.focus.as_deref() == Some("find");
-            let q = R::new(CX + 18.0, r.y + 2.0, W - 36.0, 32.0);
-            g.fill(q, 16.0, g.card());
-            if on { g.stroke(q.inset(0.5), 15.5, g.accent, 1.5); } else if r.over(q) { g.fill(q, 16.0, g.hover()); }
-            g.glyph(0xE721, R::new(q.x + 10.0, q.y, 20.0, q.h), 13.0, g.fg2());
-            let t = R::new(q.x + 38.0, q.y, q.w - 80.0, q.h);
-            if p.query.is_empty() { g.text("搜索名称、说明或作者", t, 12.5, false, Al::L, g.fg2()); }
-            g.text(&p.query, t, 12.5, false, Al::L, g.fg());
-            if on { g.fill(R::new(t.x + if p.query.is_empty() { -2.0 } else { g.width(&p.query, 12.5, false).min(t.w) + 1.0 }, q.y + 8.0, 1.5, 16.0), 0.0, g.accent); }
-            r.hit(q, Act::PlugFocus("find".into()));
-            if !p.query.is_empty() {
-                let x = R::new(q.x + q.w - 32.0, q.y + 4.0, 24.0, 24.0);
-                if r.over(x) { g.fill(x, 12.0, g.hover()); }
-                g.glyph(0xE711, x, 9.0, g.fg2());
-                r.hit(x, Act::StoreClear);
-            }
-            r.y += 42.0;
-            let mut x = CX + 18.0;
-            for (i, t) in ["全部", "已安装"].into_iter().chain(store::KINDS).enumerate() {
-                let n = s.list.iter().filter(|e| e.fits(i, "")).count();
-                // 没有插件的分类不列出来
-                if n == 0 && i > 1 && i != p.pick { continue; }
-                let t = format!("{t} {n}");
-                let q = R::new(x, r.y, g.width(&t, 12.0, false) + 20.0, 26.0);
-                x += q.w + 6.0;
-                let on = p.pick == i;
-                g.fill(q, 13.0, if on { g.accent } else { g.track() });
-                if !on && r.over(q) { g.fill(q, 13.0, g.hover()); }
-                g.text(&t, q, 12.0, false, Al::C, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
-                r.hit(q, Act::StoreTab(i));
-            }
-            r.y += 38.0;
-        }
-        let found: Vec<&store::Entry> = s.list.iter().filter(|e| e.fits(p.pick, &p.query)).collect();
-        if found.is_empty() && !s.list.is_empty() {
-            let t = if !p.query.trim().is_empty() { "没有找到符合的插件，换个词或分类试试" } else if p.pick == 1 { "还没有安装插件" } else { "这个分类还没有插件" };
-            g.text(t, R::new(CX + 18.0, r.y + 30.0, W - 36.0, 24.0), 13.0, false, Al::C, g.fg2());
-            r.y += 90.0;
-        }
-        let (cw, ph, ch) = ((W - 36.0 - 12.0) / 2.0, 118.0, 210.0);
-        let px = |n: f32| (n * self.scale).round() as i32;
-        // 系统关了动画就不闪
-        let calm = !self.fx_ok();
-        for (i, e) in found.iter().enumerate() {
-            let c = R::new(CX + 18.0 + (i % 2) as f32 * (cw + 12.0), r.y + (i / 2) as f32 * (ch + 12.0), cw, ch);
-            // 懒加载：只取看得见的和紧挨着的一排，其余的滚动到了再说
-            if c.y > r.bot + ch || c.y + c.h < r.top - ch { continue; }
-            let load = |f: &Option<store::File>, n: f32| -> (Option<_>, f32, bool) {
-                let Some(f) = f else { return (None, 1.0, false) };
-                let b = if s.pics.contains(&f.sha) { self.icons.pic(&store::pic(f).to_string_lossy(), px(n)) } else if !store::want(&s, self.ctl.0 as isize, &e.id, f, src, self.cfg.val(store::PAGE, "url").unwrap_or("")) { return (None, 1.0, false) } else { None };
-                let mut seen = self.seen.borrow_mut();
-                if b.is_none() { seen.remove(&f.sha); return (None, 0.0, true); }
-                let k = if calm { 1.0 } else { (seen.entry(f.sha.clone()).or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() / 0.28).min(1.0) };
-                (b, 1.0 - (1.0 - k).powi(3), k < 1.0)
-            };
-            let (shot_b, shot_k, m1) = load(&e.preview, cw);
-            let (icon_b, icon_k, m2) = load(&e.icon, 34.0);
-            if c.y > r.bot || c.y + c.h < r.top { continue; }
-            if (m1 || m2) && !calm { self.shimmer.set(true); }
-            let on = self.plugins.list.iter().any(|x| x.id == e.id && x.on);
-            let busy = s.busy.as_deref() == Some(e.id.as_str());
-            let (t, main, act) = match e.have {
-                _ if busy => ("下载中", false, Act::None),
-                Have::No => ("安装", true, Act::StoreGet(e.id.clone())),
-                Have::Differs => ("更新", true, Act::StoreGet(e.id.clone())),
-                Have::Same if on => ("设置", false, Act::PlugPage(e.id.clone())),
-                Have::Same => ("启用", false, Act::Plug(e.id.clone())),
-            };
-            plate(g, c, 12.0);
-            let shot = R::new(c.x, c.y, c.w, ph);
-            // 流光从左上往右下依次扫过
-            let wave = ((self.born.elapsed().as_secs_f32() / 1.3 + 1.0 - (i % 2 + i / 2) as f32 * 0.09).fract() * 1.25).min(1.0);
-            let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
-            if shot_k < 1.0 { hold(shot, 12.0, m1); }
-            match &shot_b { Some(b) => g.image_in(b, shot, 12.0, shot_k), None if !m1 => { g.fill(shot, 12.0, g.track()); g.glyph(0xE8B9, shot, 24.0, g.fg2()); } _ => {} }
-            if e.run {
-                let q = R::new(c.x + c.w - 74.0, c.y + 8.0, 66.0, 20.0);
-                g.fill(q, 10.0, rgba(0, 0.55));
-                g.text("会运行脚本", q, 10.5, false, Al::C, rgba(0xFFFFFF, 0.95));
-            }
-            let q = R::new(c.x + 10.0, c.y + ph + 10.0, 34.0, 34.0);
-            if icon_b.is_none() && m2 { hold(q, 8.0, true); }
-            match &icon_b { Some(b) => g.image_in(b, q, 0.0, icon_k), None if m2 => {} None => { g.fill(q, 8.0, g.track()); g.text(&e.name.chars().take(1).collect::<String>(), q, 15.0, true, Al::C, g.fg2()); } }
-            g.text(&e.name, R::new(q.x + 42.0, q.y, cw - 126.0, 19.0), 13.0, true, Al::L, g.fg());
-            g.text(if e.by.is_empty() { "未署名" } else { &e.by }, R::new(q.x + 42.0, q.y + 18.0, cw - 126.0, 15.0), 11.0, false, Al::L, g.fg2());
-            let bt = R::new(c.x + c.w - 66.0, q.y + 4.0, 56.0, 26.0);
-            if main {
-                g.fill(bt, 13.0, g.accent);
-                if r.over(bt) { g.fill(bt, 13.0, rgba(0xFFFFFF, 0.14)); }
-                g.text(t, bt, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
-                r.hit(bt, act);
-            } else { r.btn(bt, t, if busy { g.fg2() } else { g.fg() }, act); }
-            for (n, l) in crate::panel::wrap(g, &e.desc, 11.0, cw - 22.0, 2).iter().enumerate() { g.text(l, R::new(c.x + 11.0, q.y + 41.0 + n as f32 * 15.0, cw - 18.0, 15.0), 11.0, false, Al::L, g.fg2()); }
-        }
-        r.y += found.len().div_ceil(2) as f32 * (ch + 12.0);
-        r.end();
-        r.btns(vec![(if s.loading { "正在刷新…" } else { "刷新清单" }, g.fg(), Act::StoreList), ("提交我的插件", g.fg(), Act::Launch(store::HOME.into(), String::new()))]);
-        r.note("文件会与清单里的校验值核对，不一致就不安装。装好后默认不启用");
-        r.note("标着「会运行脚本」的插件拥有和你一样的权限，请先确认信任作者");
-    }
-    fn store_list(&self, force: bool) { crate::store::refresh(self.ctl.0 as isize, force); }
-    pub fn store_src(&self) -> usize { self.cfg.val(crate::store::PAGE, "source").and_then(|v| v.parse().ok()).filter(|n| *n < crate::store::SOURCES.len()).unwrap_or(0) }
-    /// 插件文件有增减：重新扫描并刷新各处
-    pub fn plug_reload(&mut self, force: bool) {
-        let c = self.cfg.clone();
-        self.plugins.load(&c, force);
-        self.sync_dock();
-        self.plug_sync();
-        self.draw_bars();
+        r.note(&format!("当前占用私有内存 {} MB", crate::sys::private_bytes() >> 20));
     }
 
     // ---------- 窗口 ----------
@@ -1018,27 +753,11 @@ impl App {
     /// 编辑当前文本框
     pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
         let Some(p) = self.prefs_mut() else { return };
-        let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
-        // 搜索词不存进配置
-        if id == crate::store::PAGE && k == "find" {
-            f(&mut p.query);
-            p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
-            p.scroll = 0.0;
-            self.glide.wheel.set(None);
-            return self.draw_pop();
-        }
-        let def = self.plugins.list.iter().find(|x| x.id == id).and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.clone()).unwrap_or_default();
-        let mut v = self.cfg.val(&id, &k).map(String::from).unwrap_or(def);
+        if p.focus != Some("isle_city") { return; }
+        let mut v = self.cfg.isle_city.clone();
         f(&mut v);
-        self.cfg.put(&id, &k, v.chars().filter(|c| !c.is_control()).take(300).collect());
+        self.cfg.isle_city = v.chars().filter(|c| !c.is_control()).take(80).collect();
         self.draw_pop();
-    }
-    /// 拖动插件滑块：只改数值，松手后插件才重新载入
-    pub fn plug_slide(&mut self, k: &str, v: f32) {
-        let Some(id) = self.prefs_mut().and_then(|p| p.page.clone()) else { return };
-        let Some(Ctl::Slider { lo, hi, step, .. }) = self.plugins.list.iter().find(|x| x.id == id).and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.ctl.clone()) else { return };
-        let n = (lo + ((v * (hi - lo)) / step).round() * step).clamp(lo, hi);
-        self.cfg.put(&id, k, format!("{}", (n * 100.0).round() / 100.0));
     }
 
     // ---------- 修改 ----------
@@ -1058,48 +777,20 @@ impl App {
     pub fn setting(&mut self, a: Act) {
         self.glide.wheel.set(None);
         let old = self.cfg.clone();
-        let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {
             Act::Win(k) => return self.win(k),
             Act::Tab(i) => {
-                let i = i.min(PLUG);
-                if i == PLUG { self.plugins.load(&old, false); }
-                if let Some(p) = self.prefs_mut() { (p.tab, p.scroll, p.page) = (i, 0.0, None); }
+                if let Some(p) = self.prefs_mut() { (p.tab, p.scroll, p.focus) = (i.min(SYS), 0.0, None); }
                 return self.draw_pop();
             }
-            Act::PlugPage(id) => {
-                if id == crate::store::PAGE { crate::store::scan(); self.store_list(false); }
-                self.plugins.load(&old, false);
-                if let Some(p) = self.prefs_mut() { (p.tab, p.scroll, p.page) = (PLUG, 0.0, Some(id).filter(|s| !s.is_empty())); p.query.clear(); }
-                return self.draw_pop();
-            }
-            Act::PlugFocus(k) => {
+            Act::Focus(k) => {
                 if let Some(p) = self.prefs_mut() {
                     p.focus = Some(k);
                     unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), windows::Win32::UI::Input::Ime::IACE_DEFAULT); }
                 }
                 return self.draw_pop();
             }
-            Act::PlugSet(k, v) => self.cfg.put(&page, &k, v),
-            Act::PlugReset => self.cfg.sets.retain(|s| s.0 != page),
             Act::Reload => return self.reload(),
-            Act::PlugReload => { self.plug_reload(true); return self.draw_pop(); }
-            Act::StoreTab(i) => { if let Some(p) = self.prefs_mut() { (p.pick, p.scroll) = (i, 0.0); } return self.draw_pop(); }
-            Act::StoreClear => { if let Some(p) = self.prefs_mut() { p.query.clear(); p.scroll = 0.0; } return self.draw_pop(); }
-            Act::StoreList => { self.store_list(true); return self.draw_pop(); }
-            Act::StoreGet(id) => {
-                let own = self.cfg.val(crate::store::PAGE, "url").unwrap_or("").to_string();
-                crate::store::install(self.ctl.0 as isize, &id, self.store_src(), &own);
-                return self.draw_pop();
-            }
-            // 设置值留着，重新装回来还能用
-            Act::PlugDrop(id) => {
-                if !crate::store::remove(&id) { return; }
-                self.cfg.plugins.retain(|p| *p != id);
-                crate::store::scan();
-                if let Some(p) = self.prefs_mut() { (p.scroll, p.page) = (0.0, None); }
-                self.plug_reload(false);
-            }
             Act::Pick(k, i) => {
                 if k == "palette" { self.cfg.set_pal(i); } else if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
                 // 换材质时给一个合适的起始浓度，之后可再细调
@@ -1123,8 +814,7 @@ impl App {
             Act::Screen(id, dock) => { let all: Vec<String> = crate::view::displays().into_iter().map(|i| i.id).collect(); self.cfg.flip_screen(&id, dock, &all); }
             Act::Home(id) => self.cfg.home = id,
             Act::CtlReset => self.cfg.ctl_reset(),
-            Act::Layout(usize::MAX) => if let Some(u) = self.undo.take() { self.cfg = u; },
-            Act::Layout(i) => { if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
+            Act::Undo => if let Some(u) = self.undo.take() { self.cfg = u; },
             Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
             Act::Accent(u32::MAX) => self.cfg.accent_auto = true,
@@ -1137,7 +827,6 @@ impl App {
                 // 显示器的安排跟着电脑走，不跟方案走
                 (self.cfg.screens, self.cfg.home) = (old.screens.clone(), old.home.clone());
             }
-            Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
             Act::ClockFmt(f) => { let s = self.cfg.secs(); self.cfg.clock = f.into(); self.cfg.set_secs(s); }
             Act::AppsKey(k) => {
                 self.cfg.hotkeys.retain(|h| h.target != ":apps");
@@ -1145,7 +834,6 @@ impl App {
             }
             Act::Place(m, z) => self.cfg.place(m, z),
             Act::Shift(m, d) => self.cfg.shift(m, d),
-            Act::Plug(id) => { if old.plugins.contains(&id) { self.cfg.plugins.retain(|p| *p != id) } else { self.cfg.plugins.push(id) } }
             _ => return,
         }
         self.apply(&old);
@@ -1158,12 +846,12 @@ mod tests {
     #[test]
     fn palettes() {
         let mut o = Opts::default();
-        o.set_pal(3);
-        assert_eq!((o.palette, o.accent), (3, crate::config::PALS[3].accent));
+        o.set_pal(1);
+        assert_eq!((o.palette, o.accent), (1, crate::config::PALS[1].accent));
         o.set_pal(0);
         assert_eq!(o, Opts::default());
         // 自己挑过的强调色，回到默认配色时保留
-        o.set_pal(4);
+        o.set_pal(1);
         o.accent = 0x123456;
         o.set_pal(0);
         assert_eq!((o.palette, o.accent), (0, 0x123456));
@@ -1176,19 +864,9 @@ mod tests {
         let mut c = Config::default();
         let left = c.zones[0].clone();
         c.flip_user();
-        assert_eq!(c.zones[0][..2], [0, 12]);
+        assert_eq!(c.zones[0][..2], [0, 11]);
         assert_eq!(Config::parse(&c.text()).zones, c.zones);
         c.flip_user();
         assert_eq!(c.zones[0], left);
-    }
-    #[test]
-    fn presets() {
-        for (i, p) in PRESETS.iter().enumerate() {
-            // 之前调成悬浮的顶栏，换预设后必须回到贴边满宽
-            let mut o = Opts { bar_gap: 9.0, bar_w: 60.0, bar_radius: 12.0, ..Default::default() };
-            p.put(&mut o);
-            assert_eq!((o.bar_gap, o.bar_w, o.bar_radius), (0.0, 100.0, 0.0), "{}", p.name);
-            assert_eq!(PRESETS.iter().position(|q| q.on(&o)), Some(i));
-        }
     }
 }

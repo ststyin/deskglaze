@@ -189,25 +189,6 @@ impl Gfx {
         if self.dry.get() { return; }
         unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
     }
-    /// 正方形画布里居中放着的宽图：按宽度铺进 r，上下空白不画
-    pub fn image_wide(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_in(b, r, rad, 1.0) }
-    pub fn image_in(&self, b: &ID2D1Bitmap, r: R, rad: f32, op: f32) { let n = r.w; self.image_part(b, R::new(r.x, r.y + (r.h - n) / 2.0, n, n), r, rad, op); }
-    /// 加载占位：底色上一道流光，t 为 0..1
-    pub fn shine(&self, r: R, rad: f32, t: f32) {
-        self.fill(r, rad, self.track());
-        if self.dry.get() { return; }
-        let (w, c) = (r.w * 0.55, if self.lit() { rgba(0xFFFFFF, 0.13) } else { rgba(0xFFFFFF, 0.95) });
-        // 浅色面板上底色要深一点，流光才看得见
-        if !self.lit() { self.fill(r, rad, rgba(0x000000, 0.05)); }
-        let x = r.x - w + (r.w + 2.0 * w) * t;
-        unsafe {
-            let s: Vec<_> = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: C { a: c.a * a, ..c } }).collect();
-            let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: x - w / 2.0, Y: r.y }, endPoint: Vector2 { X: x + w / 2.0, Y: r.y + r.h * 0.35 } };
-            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
-                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
-            }
-        }
-    }
     /// 圆角图片
     pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_part(b, r, r, rad, 1.0); }
     /// 图片铺在 r，只露出圆角框 q 里的部分

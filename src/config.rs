@@ -15,8 +15,8 @@ pub struct Pin {
 pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
 
 /// 顶栏模块：(标识, 显示名)
-pub const MODS: [(&str, &str); 13] = [
-    ("logo", "系统菜单"), ("app", "当前应用"), ("menu", "应用菜单"), ("plugins", "插件"), ("tray", "托盘图标"),
+pub const MODS: [(&str, &str); 12] = [
+    ("logo", "系统菜单"), ("app", "当前应用"), ("menu", "应用菜单"), ("tray", "托盘图标"),
     ("desks", "虚拟桌面"), ("ime", "输入法"), ("status", "状态图标"), ("notif", "通知铃铛"), ("clock", "时钟"),
     ("start", "开始按钮"), ("tasks", "任务图标"), ("user", "当前用户"),
 ];
@@ -68,10 +68,11 @@ macro_rules! opts {
 
 opts! {
     flag {
-        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
+        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, bar_autohide = false,
+        island = true, isle_bounce = true, isle_idle = true, isle_jobs = true, isle_volume = true, isle_power = true, isle_low = true, isle_device = true, isle_net = true, isle_lock = true, isle_dnd = true, isle_mic = true, isle_note = false, isle_clip = false, isle_hist = true, isle_cover = true, isle_anim = true, isle_lyrics = true, isle_press = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -87,26 +88,17 @@ opts! {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 4;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
-        palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
+        palette = 0, 2; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
+        isle_shape = 0, 2; isle_blend = 0, 3; isle_left = 1, 7; isle_right = 2, 7; isle_look = 0, 3; isle_size = 0, 3; isle_lines = 3, 6; isle_show = 0, 3;
     }
 }
 
 /// 一套配色：深色、浅色模式各自的 (底色, 文字)，以及强调色
 pub struct Pal { pub name: &'static str, pub dark: (u32, u32), pub light: (u32, u32), pub accent: u32 }
 const fn pal(name: &'static str, dark: (u32, u32), light: (u32, u32), accent: u32) -> Pal { Pal { name, dark, light, accent } }
-pub const PALS: [Pal; 12] = [
+pub const PALS: [Pal; 2] = [
     pal("默认", (0x1E1E20, 0xFFFFFF), (0xF6F6F8, 0x101012), 0x0A84FF),
-    pal("Nord", (0x2E3440, 0xECEFF4), (0xECEFF4, 0x2E3440), 0x5E81AC),
-    pal("Catppuccin", (0x1E1E2E, 0xCDD6F4), (0xEFF1F5, 0x4C4F69), 0x8839EF),
-    pal("Dracula", (0x282A36, 0xF8F8F2), (0xF8F8F2, 0x282A36), 0xBD93F9),
-    pal("Gruvbox", (0x282828, 0xEBDBB2), (0xFBF1C7, 0x3C3836), 0xD65D0E),
-    pal("Tokyo Night", (0x1A1B26, 0xC0CAF5), (0xE1E2E7, 0x343B58), 0x7AA2F7),
-    pal("Rosé Pine", (0x191724, 0xE0DEF4), (0xFAF4ED, 0x575279), 0xEB6F92),
-    pal("Everforest", (0x2D353B, 0xD3C6AA), (0xFDF6E3, 0x5C6A72), 0x8DA101),
-    pal("Solarized", (0x002B36, 0xEEE8D5), (0xFDF6E3, 0x586E75), 0x268BD2),
-    pal("One Dark", (0x282C34, 0xD7DAE0), (0xFAFAFA, 0x383A42), 0x4078F2),
-    pal("樱花", (0x3A2A33, 0xFBE9F0), (0xFFF0F5, 0x5A3A48), 0xF472A0),
     pal("午夜", (0x000000, 0xF2F2F7), (0xFFFFFF, 0x101012), 0x5E5CE6),
 ];
 
@@ -156,10 +148,8 @@ pub struct Config {
     /// 顶栏左 / 中 / 右各放哪些模块（MODS 下标），没列出的隐藏
     pub zones: [Vec<u8>; 3],
     pub hotkeys: Vec<Hotkey>,
-    /// 已启用的插件
-    pub plugins: Vec<String>,
-    /// 插件设置：(插件, 键, 值)，只存改过的
-    pub sets: Vec<(String, String, String)>,
+    /// 灵动岛天气城市（留空则不查询）
+    pub isle_city: String,
     pub pins: Vec<Pin>,
     /// 应用面板里不显示的应用、改过的分类
     pub hidden: Vec<String>,
@@ -205,8 +195,8 @@ pub fn zone(v: &str) -> Vec<u8> { v.split(',').filter_map(|s| MODS.iter().positi
 impl Default for Config {
     fn default() -> Config {
         Config {
-            o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
+            o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("tray,desks,ime,status,notif,clock")],
+            hotkeys: vec![], isle_city: String::new(), pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
         }
     }
 }
@@ -241,11 +231,7 @@ impl Config {
                 // 旧版本的两个开关
                 "seconds" => secs = v == "1",
                 "glass" => solid = v == "0",
-                "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
-                "set" => {
-                    let mut p = v.splitn(3, '|');
-                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a, b, x.into()); }
-                }
+                "isle_city" => c.isle_city = v.into(),
                 "hotkey" => {
                     let mut p = v.splitn(3, '|').map(|s| s.trim().to_string());
                     if let (Some(keys), Some(target)) = (p.next(), p.next()) { c.hotkeys.push(Hotkey { keys, target, args: p.next().unwrap_or_default() }); }
@@ -289,9 +275,8 @@ impl Config {
         self.o.write(&mut s);
         let z = |v: &[u8]| v.iter().map(|i| MODS[*i as usize].0).collect::<Vec<_>>().join(",");
         s += &format!("clock={}\nbar_left={}\nbar_center={}\nbar_right={}\n", self.clock, z(&self.zones[0]), z(&self.zones[1]), z(&self.zones[2]));
+        if !self.isle_city.is_empty() { s += &format!("isle_city={}\n", self.isle_city); }
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
-        for p in &self.plugins { s += &format!("plugin={p}\n"); }
-        for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for t in &self.hidden { s += &format!("hide={t}\n"); }
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
@@ -317,10 +302,6 @@ impl Config {
         }
     }
 
-    pub fn val(&self, id: &str, k: &str) -> Option<&str> { self.sets.iter().find(|s| s.0 == id && s.1 == k).map(|s| s.2.as_str()) }
-    pub fn put(&mut self, id: &str, k: &str, v: String) {
-        match self.sets.iter_mut().find(|s| s.0 == id && s.1 == k) { Some(s) => s.2 = v, None => self.sets.push((id.into(), k.into(), v)) }
-    }
     pub fn has(&self, m: &str) -> bool { self.bar_on() && self.in_zones(m) }
     pub fn in_zones(&self, m: &str) -> bool { self.zones.iter().flatten().any(|i| MODS[*i as usize].0 == m) }
     /// 模块所在区域：0 左 1 中 2 右 3 隐藏
@@ -401,9 +382,9 @@ mod tests {
     }
     #[test]
     fn roundtrip() {
-        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\ntray=a|b.exe|1\ntray=c.exe:2|0\ntray=bad\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
-        assert_eq!((c.icon, c.theme, c.accent, c.plugins.len()), (48.0, 0, 0xFF0000, 1));
-        assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
+        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nisle_city=北京\nisle_size=1\nisle_press=1\nhide=x!y\nkind=x!y|3\nmute=m\ntray=a|b.exe|1\ntray=c.exe:2|0\ntray=bad\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
+        assert_eq!((c.icon, c.theme, c.accent, c.isle_city.as_str(), c.isle_size, c.isle_press), (48.0, 0, 0xFF0000, "北京", 1, true));
+        assert_eq!((c.zone_of(8), c.zone_of(3), c.zone_of(4)), (1, 2, 3));
         assert_eq!(c.trays, [("a|b.exe".to_string(), true), ("c.exe:2".to_string(), false)]);
         assert_eq!(Config::parse(&c.text()).trays, c.trays);
         assert_eq!((c.kind_of("x!y"), c.hidden[0].as_str(), c.mutes[0].as_str()), (Some(3), "x!y", "m"));
@@ -416,10 +397,10 @@ mod tests {
         k.set_image("x!y", "D:\\图.png");
         k.icons.remove(0);
         assert_eq!((k.control[3], k.image("x!y"), Config::parse(&k.text()) == k), (4, Some("D:\\图.png"), true));
-        c.place(9, 0);
-        c.shift(9, -1);
-        assert_eq!(c.zones[0], [0, 1, 9, 2]);
-        c.place(9, 3);
+        c.place(8, 0);
+        c.shift(8, -1);
+        assert_eq!(c.zones[0], [0, 1, 8, 2]);
+        c.place(8, 3);
         assert!(!c.has("clock"));
         c.set_secs(true);
         assert!(c.secs());

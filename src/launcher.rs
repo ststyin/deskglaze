@@ -333,7 +333,7 @@ impl App {
 
     /// 让键盘输入落到搜索框，输入法候选窗口跟着光标
     pub fn apps_focus(&self) {
-        let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps | Kind::Panel(_))) else { return };
+        let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps)) else { return };
         use windows::Win32::UI::Input::Ime::*;
         let (x, y) = self.caret.get();
         let pt = POINT { x: (x * self.scale) as i32, y: (y * self.scale) as i32 };

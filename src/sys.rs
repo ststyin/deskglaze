@@ -64,14 +64,6 @@ pub fn set_autostart(on: bool) {
     }
 }
 
-/// 旧名的自启项换成新名，指向当前程序
-pub fn migrate_autostart() {
-    unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, RUN, w!("PerfreeDock"), RRF_RT_REG_SZ, None, None, None).is_err() { return; }
-        set_autostart(true);
-        if autostart() { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("PerfreeDock")); }
-    }
-}
 
 /// (桌面总数, 当前序号)
 pub fn desktops() -> (usize, usize) {
@@ -446,12 +438,135 @@ pub fn shutdown(arg: &'static str) {
     let _ = c.creation_flags(0x0800_0000).spawn();
 }
 
+// ---------- 资源采样与受限命令执行 ----------
+
+/// 处理器、内存占用（%），给控制中心和灵动岛用
+pub fn load() -> (u32, u32) {
+    use windows::Win32::System::SystemInformation::*;
+    use windows::Win32::System::Threading::GetSystemTimes;
+    struct State { cpu: Option<(u64, u64)>, load: u32, at: Option<std::time::Instant> }
+    static S: std::sync::Mutex<State> = std::sync::Mutex::new(State { cpu: None, load: 0, at: None });
+    let mut s = S.lock().unwrap();
+    if s.at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(900)) {
+        let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if unsafe { GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)) }.is_ok() {
+            let n = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            let (idle, all) = (n(i), n(k) + n(u));
+            if let Some((a, b)) = s.cpu { if all > b { s.load = (100 - (idle.saturating_sub(a) * 100 / (all - b)).min(100)) as u32; } }
+            s.cpu = Some((idle, all));
+            s.at = Some(std::time::Instant::now());
+        }
+    }
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { let _ = GlobalMemoryStatusEx(&mut m); }
+    (s.load, m.dwMemoryLoad)
+}
+
+pub fn private_bytes() -> usize {
+    use windows::Win32::System::ProcessStatus::*;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+    unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32); }
+    m.PrivateUsage
+}
+
+struct Own(HANDLE);
+impl Drop for Own { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } } }
+
+/// 在受限作业中运行命令（curl 等）并取得输出
+pub fn exec(cmd: &str, dir: &std::path::Path, secs: u32, mb: u32) -> Result<String, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::System::JobObjects::*;
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::Threading::*;
+    const OUT: usize = 64 * 1024;
+    let e = |what: &'static str| move |e: windows::core::Error| format!("{what}: {}", e.message());
+    unsafe {
+        let job = Own(CreateJobObjectW(None, None).map_err(e("作业"))?);
+        let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        lim.BasicLimitInformation.ActiveProcessLimit = 8;
+        lim.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS.0;
+        lim.JobMemoryLimit = (mb as usize) << 20;
+        SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &lim as *const _ as _, size_of_val(&lim) as u32).map_err(e("作业限制"))?;
+        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION { ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, ..Default::default() };
+        rate.Anonymous.CpuRate = 2500;
+        let _ = SetInformationJobObject(job.0, JobObjectCpuRateControlInformation, &rate as *const _ as _, size_of_val(&rate) as u32);
+
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
+        let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut r, &mut w, Some(&sa), OUT as u32).map_err(e("管道"))?;
+        let (r, w) = (Own(r), Own(w));
+        let _ = SetHandleInformation(r.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+
+        let mut n = 0usize;
+        let _ = InitializeProcThreadAttributeList(None, 2, None, &mut n);
+        let mut buf = vec![0usize; n.div_ceil(size_of::<usize>())];
+        let al = LPPROC_THREAD_ATTRIBUTE_LIST(buf.as_mut_ptr() as _);
+        InitializeProcThreadAttributeList(Some(al), 2, None, &mut n).map_err(e("属性"))?;
+        let (hs, js) = ([w.0], [job.0]);
+        let set = UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, Some(hs.as_ptr() as _), size_of_val(&hs), None, None)
+            .and_then(|_| UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, Some(js.as_ptr() as _), size_of_val(&js), None, None));
+        let mut si = STARTUPINFOEXW { lpAttributeList: al, ..Default::default() };
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdOutput = w.0;
+        si.StartupInfo.hStdError = w.0;
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut c: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
+        let made = set.and_then(|_| CreateProcessW(None, Some(PWSTR(c.as_mut_ptr())), None, None, true, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, None,
+            &HSTRING::from(dir.as_os_str()), &si as *const _ as *const STARTUPINFOW, &mut pi));
+        DeleteProcThreadAttributeList(al);
+        drop(w);
+        made.map_err(e("无法启动"))?;
+        let (p, _t) = (Own(pi.hProcess), Own(pi.hThread));
+        let late = WaitForSingleObject(p.0, secs * 1000) != WAIT_OBJECT_0;
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(p.0, &mut code);
+        let _ = TerminateJobObject(job.0, 1);
+        if late { return Err(format!("超过 {secs} 秒未完成（或输出超过 64 KB），已结束")); }
+        let (mut out, mut b) = (vec![], [0u8; 4096]);
+        while out.len() < OUT {
+            let mut n = 0u32;
+            if ReadFile(r.0, Some(&mut b), Some(&mut n), None).is_err() || n == 0 { break; }
+            out.extend_from_slice(&b[..n as usize]);
+        }
+        let s = decode(&out);
+        if code != 0 { return Err(format!("退出码 {}：{}", code as i32, s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("没有输出").chars().take(80).collect::<String>())); }
+        Ok(s)
+    }
+}
+
+fn decode(b: &[u8]) -> String {
+    let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
+    if let Ok(s) = std::str::from_utf8(b) { return s.into(); }
+    from_cp(b, system_cp())
+}
+fn system_cp() -> u32 {
+    use windows::Win32::Globalization::*;
+    unsafe {
+        let mut cp = [0u16; 8];
+        let n = GetLocaleInfoEx(w!("!x-sys-default-locale"), LOCALE_IDEFAULTCODEPAGE, Some(&mut cp));
+        String::from_utf16_lossy(&cp[..(n - 1).max(0) as usize]).parse().unwrap_or(936)
+    }
+}
+fn from_cp(b: &[u8], cp: u32) -> String {
+    use windows::Win32::Globalization::*;
+    unsafe {
+        let n = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, None);
+        let mut w = vec![0u16; n.max(0) as usize];
+        MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, Some(&mut w));
+        String::from_utf16_lossy(&w)
+    }
+}
+
 #[allow(dead_code)]
 fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as Interface>::IID; None }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hotkey;
+    use super::*;
     #[test]
     fn hotkeys() {
         assert_eq!(parse_hotkey("Ctrl + Alt + T"), Some((3, 0x54)));
@@ -459,4 +574,27 @@ mod tests {
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
         for bad in ["t", "ctrl", "ctrl+t+y", "ctrl+f99", "", "ctrl+啊"] { assert_eq!(parse_hotkey(bad), None, "{bad}"); }
     }
+    #[test]
+    fn exec_ok() {
+        let d = std::env::temp_dir();
+        let t = if system_cp() == 936 { "你好" } else { "hello" };
+        assert_eq!(exec(&format!("cmd /c echo {t}& cd"), &d, 10, 64).unwrap().lines().next(), Some(t));
+        assert!(exec("cmd /c echo oops& exit 3", &d, 10, 64).unwrap_err().contains("退出码 3：oops"));
+        assert!(exec("no-such-program-x", &d, 10, 64).unwrap_err().contains("无法启动"));
+    }
+    #[test]
+    fn exec_timeout_kills_tree() {
+        let t = std::time::Instant::now();
+        assert!(exec("cmd /c ping -n 30 127.0.0.1", &std::env::temp_dir(), 1, 64).unwrap_err().contains("超过 1 秒"));
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+    #[test]
+    fn exec_memory_limit() {
+        let c = "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; $a = New-Object byte[] 200MB; 'got it'\"";
+        let r = exec(c, &std::env::temp_dir(), 30, 96);
+        assert!(!matches!(&r, Ok(s) if s.contains("got it")), "{r:?}");
+        assert!(exec(c, &std::env::temp_dir(), 30, 512).unwrap().contains("got it"));
+    }
+    #[test]
+    fn gbk() { assert_eq!(from_cp(&[0xC4, 0xE3, 0xBA, 0xC3], 936), "你好"); }
 }

@@ -16,15 +16,11 @@ mod helper;
 mod island;
 mod jump;
 mod launcher;
-mod layout;
 mod lens;
 mod media;
-mod migrate;
 mod monitor;
-mod panel;
 mod notify;
 mod pinyin;
-mod plugin;
 mod popup;
 mod settings;
 #[cfg(feature = "shot")]
@@ -32,8 +28,6 @@ mod shot;
 mod sys;
 mod taskbar;
 mod tile;
-mod store;
-mod update;
 mod user;
 mod view;
 mod wall;
@@ -68,7 +62,6 @@ pub const NOTE_AUDIODEV: usize = 6;
 pub const NOTE_NOTIF: usize = 7;
 pub const NOTE_ICON: usize = 8;
 pub const NOTE_INFO: usize = 9;
-pub const NOTE_PLUGIN: usize = 10;
 pub const NOTE_PICKED: usize = 11;
 pub const NOTE_MEDIA: usize = 12;
 pub const NOTE_WALL: usize = 13;
@@ -79,11 +72,8 @@ pub const NOTE_LENS: usize = 17;
 pub const NOTE_CLIP: usize = 18;
 pub const NOTE_MON: usize = 19;
 pub const NOTE_BORN: usize = 20;
-pub const NOTE_STORE: usize = 21;
-pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
 pub const NOTE_WIFI: usize = 24;
-pub const NOTE_UPDATE: usize = 40;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -273,13 +263,11 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
-        Some("--after-update") => { update::finish(&args[1..]); return; }
         Some("--admin-remove") => { admin::remove(); return; }
         Some("--pick") => { helper::pick_file(); return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
         Some("--restore") => {
-            migrate::close_old();
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
             taskbar::restore(true);
             fx::rescue();
@@ -296,7 +284,6 @@ fn main() {
     unsafe {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
-        if !migrate::run() { return; }
         if let Err(e) = run() {
             config::log(&format!("启动失败: {e}"));
             shutdown_clean();

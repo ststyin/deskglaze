@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 /// 正按着的任务按钮或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
@@ -92,7 +92,7 @@ pub fn vol_glyph(v: Option<(f32, bool)>) -> u32 {
 
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
-enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Gap }
+enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Bell(usize), Gap }
 
 /// 三个区域各自的起点与放得下的块。右侧优先，中间其次，左侧用剩余空间；返回 [(起点, 起始下标, 结束下标); 3]
 fn arrange(w: [&[f32]; 3], x0: f32, x1: f32) -> [(f32, usize, usize); 3] {
@@ -130,12 +130,6 @@ impl App {
                 if v.is_empty() { return vec![text("编辑".into(), false, 260.0, Hit::Edit), text("窗口".into(), false, 260.0, Hit::Window)]; }
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
-            "plugins" => self.plugins.list.iter().enumerate().filter(|p| p.1.visible() && p.1.place == plugin::Place::Bar).map(|(i, p)| {
-                let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
-                // 宽度取整到 8，数字跳动时相邻内容不跟着抖
-                let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false) / 8.0).ceil() * 8.0 };
-                Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) }
-            }).collect(),
             // 应用只能查到一个图标位置，托盘只放在主位
             "tray" if self.away() => vec![],
             "tray" => {
@@ -245,7 +239,7 @@ impl App {
         }
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
-        let mut eq = None;
+        let eq = None;
         let away = self.away();
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
         let pad = 8.0 + rad * 0.3;
@@ -253,7 +247,7 @@ impl App {
         for i in &mut tray { i.rect = RECT::default(); }
 
         let mut hits: Vec<(R, Hit)> = vec![];
-        let (b, st, g, plugins) = (&self.bar, &self.st, &self.g, &self.plugins.list);
+        let (b, st, g) = (&self.bar, &self.st, &self.g);
         let (f, y, bh) = (c.bar_font, plate.y, plate.h);
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
@@ -359,14 +353,6 @@ impl App {
                             if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (y * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + (h * s) as i32 };
-                        }
-                        D::Plug(i) => {
-                            let l = &plugins[*i].bar;
-                            let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
-                            let mut x = x + 7.0;
-                            if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
-                            g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
-                            if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, y, 20.0, bh)); }
                         }
                         D::Bell(n) => {
                             match &pics[3] { Some(b) => g.image(b, R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), if c.dnd { 0.45 } else { 1.0 }), None => g.glyph(if c.dnd { 0xE7ED } else { 0xEA8F }, r, c.bar_icon, fg) }
@@ -524,9 +510,6 @@ impl App {
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
             Hit::Bell => self.open_notes(),
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => { let id = self.plugins.list[i].id.clone(); self.open_panel(&id, At::Mid(r.x + r.w / 2.0)) }
-            Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::Tray(..) | Hit::Gap | Hit::Task(_) | Hit::Win(_) => {}
         }
     }

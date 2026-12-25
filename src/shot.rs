@@ -32,16 +32,6 @@ fn pump(ms: u64) -> (Duration, Duration) {
     }
     (worst, sum)
 }
-
-/// 等插件脚本跑完，最多 20 秒
-fn uiwait() {
-    let t = Instant::now();
-    pump(120);
-    let busy = || { let mut b = false; with(|a| if let Some(id) = a.panel_id() { b = a.plugins.list.iter().any(|p| p.id == id && p.waiting()); }); b };
-    while busy() && t.elapsed() < Duration::from_secs(20) { pump(50); }
-    pump(100);
-    with(|a| { let id = a.panel_id(); config::log(&format!("面板 {id:?} 用时 {} ms，{:?}", t.elapsed().as_millis(), a.plugins.list.iter().find(|p| Some(&p.id) == id.as_ref()).map(|p| (p.els().len(), p.bar.text.clone(), p.err.clone())))); });
-}
 fn cpu() -> Duration {
     use windows::Win32::System::Threading::*;
     let mut t = [FILETIME::default(); 4];
@@ -152,32 +142,8 @@ pub fn run() {
             "usermenu" => { with(|a| { let r = a.bar.rect(&bar::Hit::User); a.bar_click(0, ((r.x + 4.0) * a.scale) as i32, 10); }); pump(300); }
             // 点固定的文件夹
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
-            "plugmenu" => { with(|a| if let Some(k) = a.plugins.list.iter().position(|p| p.id == v) { let m = a.plugin_menu(k); let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.toggle(popup::Kind::Menu(m), popup::At::Below(w / 2.0 - 60.0)); }); pump(500); }
-            // 商店：选分类、输入搜索词
-            "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.parse().unwrap_or(0))))); pump(200); }
-            "storefind" => { with(|a| a.in_prefs(|a| { a.run(popup::Act::PlugFocus("find".into())); for c in v.encode_utf16() { a.pop_char(c); } })); pump(200); }
-            // 插件面板：打开、执行动作、输入文字后回车
-            "ui" => { with(|a| { let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.open_panel(v, popup::At::Mid(w / 2.0)); }); uiwait(); }
-            "uiact" => { with(|a| a.run(popup::Act::Ui(v.into()))); uiwait(); }
-            "uitype" => { with(|a| for c in v.encode_utf16() { a.pop_char(c); }); pump(60); }
-            "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
             // 音乐条停在好看的高度
             "level" => { with(|a| { a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1.0, 0.45, 0.7, 0.35][i % 7]); a.island_draw(); a.draw_bar(); }); }
-            // 在线更新：0 检查 1 下载，等到结束；假的新版本（1 有校验值）和它的横幅；点横幅
-            "upd" => { with(|a| a.update_do(v.parse().unwrap_or(0), true)); let t = Instant::now(); let mut s = (true, String::new()); while s.0 && t.elapsed() < Duration::from_secs(200) { pump(100); with(|a| s = a.update_state(None)); } say(format!("{} 用时 {} ms", s.1, t.elapsed().as_millis())); }
-            "updfake" => { with(|a| { a.update_state(Some(v == "1")); a.update_note(); }); pump(300); with(|a| { if let Some(p) = &a.toast { p.surf.save(&out.join("upd-toast.bmp")); } let s = a.update_state(None).1; say(s); }); }
-            "updopen" => { with(|a| a.update_open(update::NOTE_SEE)); pump(300); }
-            // 在线安装：等清单或下载结束，最多 v 秒
-            "store" => {
-                with(|a| { a.open_prefs(); a.run(popup::Act::PlugPage(store::PAGE.into())); });
-                storewait(v.parse().unwrap_or(30));
-            }
-            "storesrc" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet("source".into(), v.into())))); pump(100); }
-            "storeget" => { let t = std::time::Instant::now(); with(|a| a.in_prefs(|a| a.run(popup::Act::StoreGet(v.into())))); storewait(60); say(format!("安装 {v} 用时 {} ms", t.elapsed().as_millis())); }
-            "storeon" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Plug(v.into())))); pump(2500); with(|a| say(format!("{v}: {:?}", a.plugins.list.iter().find(|p| p.id == v).map(|p| (p.on, p.bar.text.clone(), p.err.clone()))))); }
-            // 模拟主人改过文件
-            "storeedit" => { let f = plugin::user_dir().join(v).join("plugin.ini"); let s = std::fs::read_to_string(&f).unwrap_or_default(); let _ = std::fs::write(&f, s + "\n# x\n"); store::scan(); pump(100); storewait(1); }
-            "storedrop" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugDrop(v.into())))); pump(300); storewait(1); say(format!("卸载 {v}: 还在={} 旧文件夹 {}", plugin::user_dir().join(v).exists(), std::fs::read_dir(config::dir().join("plugins-old")).map(|d| d.count()).unwrap_or(0))); }
             // 拖动进度条到 v%，松手前后各报告一次
             "idrag" => with(|a| {
                 let Some(q) = a.island.as_ref().and_then(|i| i.hits.iter().find(|h| h.1 == island::Do::Seek).map(|h| h.0)) else { say("没有可拖的进度条".into()); return };
@@ -240,7 +206,7 @@ pub fn run() {
             // 双屏（先设 DESKGLAZE_SCREENS=1）：横幅重画后还在主位；在主位最大化、普通位置在副屏的窗口，最小化后归属不变。只用自己建的窗口
             "stray" => with(|a| {
                 let Some(o) = a.rest.first().map(|v| v.screen) else { return say("只有一块屏".into()) };
-                notify::FRESH.lock().unwrap().push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
+                notify::FRESH.lock().unwrap().push(notify::Note { id: 1_000_000, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
                 a.next_toast();
                 let at = |a: &app::App| a.toast.as_ref().map(|p| (p.surf.x, p.surf.y));
                 let was = at(a);
@@ -444,8 +410,6 @@ pub fn run() {
             }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
-            "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
-            "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
             // 玻璃实际重画频率：真实捕获屏幕，但不保存任何画面
             "lens" => {
                 let n = |x: &std::sync::atomic::AtomicU32| x.load(std::sync::atomic::Ordering::Relaxed);
@@ -458,7 +422,6 @@ pub fn run() {
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             "fake" => { media::fake(v == "1"); pump(700); }
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
-            "page" => { with(|a| a.run(popup::Act::PlugPage(v.into()))); pump(200); }
             "zoom" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Win(2)))); pump(200); }
             // 真实上屏约 1.5 秒，截取设置窗口与 Dock 所在区域，核对系统合成效果
             "live" => {
@@ -485,18 +448,18 @@ pub fn run() {
                     emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(120);
                     true
                 };
-                let state = || { let mut s = String::new(); with(|a| s = format!("窗口={:?} Dock图标={}", a.prefs.as_ref().map(|p| (p.min, p.zoom, p.tab, p.page.clone())), a.dock.items.iter().any(|i| i.k == dock::K::Prefs))); s };
+                let state = || { let mut s = String::new(); with(|a| s = format!("窗口={:?} Dock图标={}", a.prefs.as_ref().map(|p| (p.min, p.zoom, p.tab)), a.dock.items.iter().any(|i| i.k == dock::K::Prefs))); s };
                 with(|a| a.open_prefs());
                 say(format!("打开: {}", state()));
-                click(&|a| matches!(a, popup::Act::Tab(settings::PLUG)));
-                say(format!("点插件页={} {}", click(&|a| matches!(a, popup::Act::PlugPage(p) if p == "links")), state()));
-                say(format!("点输入框={}", click(&|a| matches!(a, popup::Act::PlugFocus(_)))));
+                click(&|a| matches!(a, popup::Act::Tab(settings::ISLAND)));
+                click(&|a| matches!(a, popup::Act::Pick("isle_left", 3)));
+                say(format!("点输入框={}", click(&|a| matches!(a, popup::Act::Focus("isle_city")))));
                 let mut h = 0;
                 with(|a| h = a.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize).unwrap_or(0));
                 for _ in 0..12 { emit(Ev::Key(h, 8)); }
-                for c in "测试ab".encode_utf16() { emit(Ev::Char(h, c)); }
+                for c in "北京".encode_utf16() { emit(Ev::Char(h, c)); }
                 emit(Ev::Key(h, 13));
-                with(|a| say(format!("保存的设置: {:?}", a.cfg.sets)));
+                with(|a| say(format!("保存的城市: {:?}", a.cfg.isle_city)));
                 click(&|a| matches!(a, popup::Act::Win(1)));
                 say(format!("最小化: {}", state()));
                 with(|a| a.prefs_click());
@@ -597,7 +560,6 @@ pub fn run() {
             "open" => { with(|a| a.open_by_code(v.parse().unwrap_or(4))); pump(400); }
             "tab" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
             "scroll" => { with(|a| if a.prefs.is_some() { a.in_prefs(|a| a.pop_wheel(-v.parse::<i32>().unwrap_or(0))) } else { a.pop_wheel(-v.parse::<i32>().unwrap_or(0)) }); }
-            "preset" => { with(|a| a.setting(popup::Act::Preset(v.parse().unwrap_or(0)))); pump(300); }
             "flip" => { with(|a| a.flip(v)); pump(300); }
             // 鼠标停在第 n 个运行中的应用上，检查预览
             "hover" => {
@@ -668,17 +630,4 @@ fn private() -> usize {
     let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
     unsafe { let _ = GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32); }
     m.PrivateUsage
-}
-
-fn storewait(secs: u64) {
-    let t = std::time::Instant::now();
-    loop {
-        pump(50);
-        let s = store::SHOP.lock().unwrap();
-        if !s.loading && s.busy.is_none() || t.elapsed().as_secs() >= secs {
-            config::log(&format!("清单 {:?} 错误 {:?} 忙 {}", s.list.iter().map(|e| (e.id.as_str(), e.have)).collect::<Vec<_>>(), s.err, s.loading || s.busy.is_some()));
-            break;
-        }
-    }
-    pump(100);
 }

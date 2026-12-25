@@ -26,7 +26,6 @@ pub const T_TOAST: usize = 6;
 pub const T_DISPLAY: usize = 7;
 pub const T_TRIM: usize = 8;
 pub const T_RESERVE: usize = 9;
-pub const T_PLUG: usize = 10;
 pub const T_ICONS: usize = 11;
 pub const T_ISLE: usize = 12;
 pub const T_FLASH: usize = 13;
@@ -37,11 +36,8 @@ pub const T_BEAT: usize = 17;
 pub const T_FIT: usize = 18;
 pub const T_CORNER: usize = 19;
 pub const T_TIP: usize = 20;
-pub const T_SHOP: usize = 21;
-pub const T_PANEL: usize = 22;
 pub const T_TUCK: usize = 23;
 pub const T_DESK: usize = 24;
-pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["无", "应用面板", "控制中心", "通知中心", "任务视图", "显示桌面", "锁屏", "资源监视", "搜索"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -68,8 +64,6 @@ static APPS_NEW: AtomicBool = AtomicBool::new(false);
 static FRESH: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new());
 /// 应用面板的图标在 Icons::map 里的键前缀，与 Dock 的图标互不影响
 const APP: &str = "app:";
-/// 插件商店的图片，离开那一页后释放
-pub const PIC: &str = "pic:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
 pub struct Icons {
@@ -98,7 +92,7 @@ impl Icons {
                     t if tasks::is_image(t) => tasks::image_icon(t, size),
                     t => tasks::shell_icon(t, size),
                 }.or_else(|| if win != 0 { tasks::window_icon(win) } else { None });
-                let px = if target.starts_with("bin:") || key.starts_with(PIC) { px } else { px.map(crate::tile::apply) };
+                let px = if target.starts_with("bin:") { px } else { px.map(crate::tile::apply) };
                 LOADED.lock().unwrap().push((key, px));
                 icon_ready(ui);
             }
@@ -184,12 +178,6 @@ impl Icons {
         self.ask(target);
         AppIcon::Wait
     }
-    pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
-        self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
-    }
-    /// 面板关了：释放它的图片；商店还开着时那一页会自己管理
-    pub fn drop_pics(&self, keep: bool) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC)); } }
     /// 自定义图标（应用面板、内置图标用）
     pub fn custom(&self, file: &str) -> Option<ID2D1Bitmap> { self.get(&format!("file:{file}"), file, 0, APP_ICON) }
     /// 取图标；没有则排队加载并返回 None
@@ -204,7 +192,7 @@ impl Icons {
         ICON_NOTED.store(false, SeqCst);
         let mut r = (false, false);
         for (k, p) in LOADED.lock().unwrap().drain(..) {
-            let b = p.and_then(|(n, px)| if k.starts_with(PIC) { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
+            let b = p.and_then(|(n, px)| g.bitmap(n, &crate::tile::tone(&px)));
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else { r.1 = true }
             // 已不需要的（面板关了）直接丢弃
             if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
@@ -265,7 +253,6 @@ pub struct App {
     fit: (isize, bool, [i32; 4]),
     /// 触发角：鼠标在哪个角、停了几拍
     at_corner: (u8, u8),
-    pub plugins: crate::plugin::Host,
     hot: usize,
     /// 被其他程序占用或写错的快捷键
     pub hot_bad: Vec<String>,
@@ -302,12 +289,8 @@ pub struct App {
     pub used: Used,
     /// 搜索框光标的位置
     pub caret: std::cell::Cell<(f32, f32)>,
-    /// 刚画的这一帧里有图片在加载或淡入
-    pub shimmer: std::cell::Cell<bool>,
     /// 设置窗口的过渡
     pub glide: crate::glide::Glide,
-    /// 商店图片第一次显示的时间，用来淡入
-    pub seen: RefCell<HashMap<String, std::time::Instant>>,
     /// 通知中心：展开的应用、各卡片的玻璃区域、折行结果
     pub note_open: HashSet<String>,
     pub cards: RefCell<Vec<(R, f32)>>,
@@ -381,8 +364,8 @@ impl App {
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, no_fx: vec![], fit: Default::default(), at_corner: (0, 0),
-            plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(),
+            hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            sub: None, leave: false, eat: false, used: Default::default(), caret: Default::default(), glide: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(),
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
         a.rebuild_rest(&all);
@@ -408,16 +391,11 @@ impl App {
         a.timer(T_RESERVE, 1200);
         a.timer(T_WARM, 5000);
         a.timer(T_DESK, 3000);
-        if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
         a.hotkeys();
         a.fit_arm();
         a.corner_arm();
-        if !a.cfg.plugins.is_empty() {
-            a.plugins.load(&a.cfg, false);
-            a.sync_dock();
-            a.plug_sync();
-        }
+        a.media_sync();
         Ok(a)
     }
 
@@ -451,24 +429,10 @@ impl App {
         }
     }
 
-    /// 运行到期的插件并安排下一次；没有启用插件时不留任何定时器
-    pub fn plug_tick(&mut self) {
-        if self.away() { return self.home(|a| a.plug_tick()); }
-        if self.all_full() { return self.untimer(T_PLUG); }
-        let bar = self.shows("plugins");
-        let [b, d, i] = self.plugins.tick(self.ctl, sys::saver(), bar);
-        if i { self.island_update(); }
-        if b { self.draw_bars(); }
-        if d { self.dirty_docks(); }
-        match self.plugins.wait(bar) { Some(ms) => self.timer(T_PLUG, ms), None => self.untimer(T_PLUG) }
-    }
-
-    /// 启用的插件变了：按需开关媒体监听、灵动岛
-    pub fn plug_sync(&mut self) {
-        if self.away() { return self.home(|a| a.plug_sync()); }
-        let (on, lyrics, online) = self.plugins.media_needs();
-        media::want(on, lyrics, online, self.ctl);
-        self.plug_tick();
+    /// 灵动岛开关或歌词设置变了：按需同步媒体监听与灵动岛
+    pub fn media_sync(&mut self) {
+        if self.away() { return self.home(|a| a.media_sync()); }
+        media::want(self.cfg.island, self.cfg.island, self.cfg.island && self.cfg.isle_lyrics, self.ctl);
         self.island_sync();
         self.anim();
     }
@@ -478,16 +442,36 @@ impl App {
         if self.away() { return self.home(|a| a.anim()); }
         let bar = self.bar.eq.filter(|_| self.cfg.bar_on() && !self.full);
         let open = self.island.as_ref().is_some_and(|i| i.open);
-        let isle = self.island.as_ref().is_some_and(|i| i.visible() && i.flash.is_none()) && (self.plugins.at(plugin::Place::Island).any(|p| p.anim) || open);
-        let run = !self.full && (bar.is_some() || isle) && media::playing() && !sys::saver();
+        let vis = self.island.as_ref().is_some_and(|i| i.visible() && i.flash.is_none());
+        let isle = vis && (self.cfg.isle_anim || open);
+        let lyric_live = vis && (open || self.cfg.isle_show == 0);
+        let playing = !self.full && media::playing() && !sys::saver();
+        let run = (bar.is_some() || isle) && playing;
         crate::beat::want(run);
         self.dance = run;
         if run { self.beating = true; }
         if bar.is_none() { self.eq = None; }
-        if isle && run { self.island_draw(); }
+        let compact_slide = !open && self.cfg.isle_show == 0 && media::get(|n| {
+            let (v, c) = n.lines();
+            c.and_then(|c| v.get(c)).is_some_and(|l| n.position() + 0.15 - l.0 < 0.33)
+        }).unwrap_or(false);
+        if playing && (isle || lyric_live) {
+            if !open && self.cfg.isle_show == 0 && self.isle_music() != self.isle.lyric {
+                self.island_update();
+            } else if isle || compact_slide {
+                self.island_draw();
+            }
+        }
         // 正在换句时逐帧，其余时候等到下一句
-        let wait = media::get(|n| { let (v, c) = n.lines(); let p = n.position() + 0.15; let since = c.and_then(|c| v.get(c)).map(|l| p - l.0).unwrap_or(9.0); let next = v.get(c.map(|c| c + 1).unwrap_or(0)).map(|l| l.0 - p).unwrap_or(9.0); if open && since < crate::island::SLIDE + 0.03 { 15 } else { ((next * 1000.0) as u32).clamp(15, if open { 250 } else { 1000 }) } }).unwrap_or(250);
-        if run && isle { self.timer(T_ANIM, wait); } else { self.untimer(T_ANIM); }
+        let wait = media::get(|n| {
+            let (v, c) = n.lines();
+            let p = n.position() + 0.15;
+            let since = c.and_then(|c| v.get(c)).map(|l| p - l.0).unwrap_or(9.0);
+            let next = v.get(c.map(|c| c + 1).unwrap_or(0)).map(|l| l.0 - p).unwrap_or(9.0);
+            let sliding = (open && since < crate::island::SLIDE + 0.03) || (!open && self.cfg.isle_show == 0 && since < 0.33);
+            if sliding { 15 } else { ((next * 1000.0) as u32).clamp(15, if open { 250 } else { 1000 }) }
+        }).unwrap_or(250);
+        if playing && (isle || lyric_live) { self.timer(T_ANIM, wait); } else { self.untimer(T_ANIM); }
     }
     /// 每个显示帧一次：音柱跟着声音走，上得快、落得慢；停止播放后缓缓归零再歇下来
     fn beat_tick(&mut self) {
@@ -556,14 +540,12 @@ impl App {
         if n.hotkeys != old.hotkeys { self.hotkeys(); }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
-        self.plugins.set(&n.sets);
-        if n.plugins != old.plugins { self.plugins.sync(&n.plugins, false); }
         crate::watch_windows(n.genie, n.wobble);
         n.save();
         // 换主位要重建界面，放到这次操作之后
         if n.home != old.home { self.timer(T_DISPLAY, 10); }
         self.sync_dock();
-        self.plug_sync();
+        self.media_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
             self.toast = None;
             self.sub = None;
@@ -582,7 +564,6 @@ impl App {
         let old = std::mem::replace(&mut self.cfg, Config::load());
         self.pack = pack();
         self.icons.clear();
-        self.plugins.load(&self.cfg, true);
         self.apply(&old);
     }
 
@@ -803,8 +784,6 @@ impl App {
             if !full { a.draw_bar(); a.dock.dirty = true; }
         });
         if !any { return; }
-        // 每块屏都全屏时插件全部暂停，退出后继续
-        self.plug_tick();
         if self.full != was {
             self.island_draw();
             if !self.full { self.isle_top(); }
@@ -989,12 +968,8 @@ impl App {
             }
             // 提前备好应用面板的缓存，第一次打开也不用等
             Ev::Timer(T_WARM) => { self.untimer(T_WARM); self.icons.apps_open(self.ctl, true); }
-            Ev::Timer(T_PLUG) => self.plug_tick(),
             Ev::Timer(T_ANIM) => self.anim(),
-            Ev::Timer(T_SHOP) => { self.untimer(T_SHOP); self.draw_prefs(); }
-            Ev::Timer(T_PANEL) => self.on_pop(|a| a.panel_tick()),
             Ev::Timer(T_BEAT) => self.isle_beat(),
-            Ev::Timer(T_UPDATE) => self.update_tick(),
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
             Ev::Timer(T_FLASH) => {
                 self.untimer(T_FLASH);
@@ -1193,21 +1168,8 @@ impl App {
             NOTE_CLIP => self.isle_clip(),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
-            NOTE_PICS => self.draw_prefs(),
-            NOTE_UPDATE => self.update_note(),
-            // 清单取回来了，或者装好了一个插件
-            NOTE_STORE => { self.plug_reload(false); self.draw_prefs(); }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); }),
-            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
-            NOTE_PLUGIN => {
-                if self.plugins.drain(self.ctl) {
-                    self.on_pop(|a| if a.panel_id().is_some() { a.panel_tick(); });
-                    self.draw_bars();
-                    self.island_update();
-                    self.dirty_docks();
-                    self.draw_prefs();
-                }
-            }
+            NOTE_MEDIA => { self.island_update(); self.anim(); }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
             NOTE_PICKED => {

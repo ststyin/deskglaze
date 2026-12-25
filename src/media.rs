@@ -221,7 +221,7 @@ fn cover(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<
 fn dir() -> PathBuf { crate::config::dir().join("lyrics") }
 
 fn curl(url: &str) -> Option<String> {
-    crate::plugin::exec(&format!("curl.exe -sf --max-time 8 -e https://y.qq.com/ \"{url}\""), &crate::config::dir(), 10, 64).ok()
+    crate::sys::exec(&format!("curl.exe -sf --max-time 8 -e https://y.qq.com/ \"{url}\""), &crate::config::dir(), 10, 64).ok()
 }
 /// 比较歌名用：去掉空格和括号里的说明，不分大小写
 fn plain(s: &str) -> String {

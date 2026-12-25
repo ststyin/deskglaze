@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum K { Apps, App, Sep, Bin, Plug, Prefs }
+pub enum K { Apps, App, Sep, Bin, Prefs }
 
 #[derive(Clone, Debug)]
 pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String }
@@ -46,7 +46,6 @@ pub struct Dock {
     gap: f32,
     /// 悬停计时器是否在走
     pub armed: bool,
-    cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     wheel: Instant,
     /// 有窗口挡在 Dock 的位置上
     pub blocked: bool,
@@ -67,7 +66,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(), blocked: false, pos: 0,
+            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, wheel: Instant::now(), blocked: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -172,8 +171,7 @@ impl App {
         self.each(|a| a.sync_one());
         // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放
         let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().map(|i| i.icon_key().into_owned())).collect();
-        let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE)));
-        self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
+        self.icons.retain(|k| k.starts_with("bin:") || live.iter().any(|l| l == k));
     }
     fn sync_one(&mut self) {
         let mut old = std::mem::take(&mut self.dock.items);
@@ -207,8 +205,6 @@ impl App {
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, "DeskGlaze 设置", "#prefs")); }
-        let plugs: Vec<Item> = self.plugins.at(plugin::Place::Dock).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
-        if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.cfg.show_bin {
             if !v.is_empty() { v.push(mk(K::Sep, "", "#sep2")); }
             self.dock.bin_full = tasks::bin_full();
@@ -337,13 +333,8 @@ impl App {
             K::Prefs => self.builtin("#prefs"),
             _ => None,
         }).collect();
-        if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) {
-            let d = &mut self.dock;
-            if media::get(|n| if d.cover.as_ref().map(|c| c.0) != Some(n.rev) { d.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| self.g.bitmap(*k, px)))); }).is_none() { d.cover = None; }
-        } else { self.dock.cover = None; }
-        let plugins = &self.plugins.list;
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
-        let Dock { surf, items, bounce, drag, cover, .. } = &mut self.dock;
+        let Dock { surf, items, bounce, drag, .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         surf.draw(&self.g, |g| {
             if slide > h { return; }
@@ -373,7 +364,6 @@ impl App {
                 if let (K::Apps | K::Prefs, Some(b)) = (it.k, &imgs[i]) { g.image(b, r, op); }
                 else if it.k == K::Apps { apps_icon(g, r); }
                 else if it.k == K::Prefs { prefs_icon(g, r); }
-                else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().and_then(|c| c.1.as_ref())); } }
                 else if let Some(b) = &imgs[i] { g.image(b, r, op); }
                 else {
                     // 图标还在加载或缺失：首字占位
@@ -510,7 +500,7 @@ impl App {
         let p = self.dock.pt(x, y);
         let i = self.dock.at(p.0, p.1);
         // 按下时面板就会收起；记住它属于谁，松开时不要又打开
-        self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_), .. }) => self.pop_from.clone(), _ => String::new() };
+        self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor, .. }) => self.pop_from.clone(), _ => String::new() };
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
             if let Some(i) = i {
@@ -602,14 +592,11 @@ impl App {
     pub fn dock_click(&mut self, i: usize) {
         let it = self.dock.items[i].clone();
         match it.k {
-            K::Apps | K::Plug if self.pressed == it.key => {}
+            K::Apps if self.pressed == it.key => {}
             K::Apps => { let at = self.above(i); self.toggle(Kind::Apps, at); }
             K::Bin => { self.close_pop(); tasks::launch("shell:RecycleBinFolder", ""); }
             K::Sep => {}
             K::Prefs => { self.close_pop(); self.prefs_click(); }
-            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
-            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => { let at = self.above(i); self.open_panel(&it.target, at); self.pop_from = it.key; }
-            K::Plug => { let (m, at) = (self.dock_menu(i), self.above(i)); self.toggle(Kind::Menu(m), at); self.pop_from = it.key; }
             K::App if self.cfg.stack && it.folder() => {
                 if self.pressed == it.key { return; }
                 let (m, at) = (folder_menu(&it.target), self.above(i));
@@ -694,37 +681,6 @@ impl App {
 fn is_app(f: &str) -> bool { let l = f.to_lowercase(); l.ends_with(".lnk") || l.ends_with(".exe") }
 /// 除应用外，文件夹和网址快捷方式也能固定
 fn can_pin(f: &str) -> bool { is_app(f) || f.to_lowercase().ends_with(".url") || std::path::Path::new(f).is_dir() }
-
-/// Dock 小组件：封面 / 环形进度 / 图标加文字 / 大字加小字
-fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
-    let q = r.inset(r.w * 0.05);
-    let rad = q.w * 0.23;
-    if p.cover {
-        if let Some(b) = cover { g.image_round(b, q, rad); return g.stroke(q.inset(0.5), rad, rgba(0xFFFFFF, 0.25), 1.0); }
-    }
-    g.fill(q, rad, rgba(0x1C1C1E, 0.94));
-    g.stroke(q.inset(0.5), rad, rgba(0xFFFFFF, 0.16), 1.0);
-    let white = rgba(0xFFFFFF, 1.0);
-    let c = p.bar.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
-    let (t, cx, cy) = (&p.bar.text, q.x + q.w / 2.0, q.y + q.h / 2.0);
-    // 文字按宽度缩小，保证放得下
-    let fit = |s: &str, size: f32, w: f32| { let tw = g.width(s, 20.0, true) * size / 20.0; if tw > w { size * w / tw } else { size } };
-    if let Some(v) = p.bar.value {
-        let c = if p.bar.color.is_none() && v >= 85 { rgba(0xFF453A, 1.0) } else { c };
-        let (rr, w) = (q.w * 0.37, q.w * 0.085);
-        g.ring(cx, cy, rr, w, 1.0, rgba(0x3A3A3C, 1.0));
-        g.ring(cx, cy, rr, w, v as f32 / 100.0, c);
-        g.text(t, q, fit(t, q.h * 0.25, q.w * 0.56), true, Al::C, white);
-    } else if !p.sub.is_empty() {
-        g.text(&p.sub, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.30), fit(&p.sub, q.h * 0.20, q.w * 0.88), true, Al::C, c);
-        g.text(t, R::new(q.x, q.y + q.h * 0.38, q.w, q.h * 0.46), fit(t, q.h * 0.36, q.w * 0.88), true, Al::C, white);
-    } else {
-        let ic = if p.bar.icon != 0 { p.bar.icon } else if p.cover { 0xE8D6 } else { 0xEA86 };
-        if t.is_empty() { return g.glyph(ic, q, q.h * 0.44, white); }
-        g.glyph(ic, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.42), q.h * 0.30, c);
-        g.text(t, R::new(q.x, q.y + q.h * 0.52, q.w, q.h * 0.36), fit(t, q.h * 0.23, q.w * 0.86), true, Al::C, white);
-    }
-}
 
 /// DeskGlaze 的标志：渐变底上一块玻璃和三个圆角图标，与系统的灰色齿轮区分开
 pub fn prefs_icon(g: &Gfx, r: R) {

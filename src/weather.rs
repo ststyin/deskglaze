@@ -32,7 +32,7 @@ pub fn get(city: &str) -> Option<Now> {
     st.now.clone()
 }
 
-fn curl(url: &str) -> Option<String> { crate::plugin::exec(&format!("curl.exe -sf --max-time 10 \"{url}\""), &crate::config::dir(), 12, 64).ok() }
+fn curl(url: &str) -> Option<String> { crate::sys::exec(&format!("curl.exe -sf --max-time 10 \"{url}\""), &crate::config::dir(), 12, 64).ok() }
 fn fetch(city: &str, spot: Option<(f64, f64)>) -> Option<((f64, f64), Now)> {
     let spot = match spot {
         Some(s) => s,
