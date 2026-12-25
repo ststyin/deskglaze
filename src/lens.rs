@@ -8,12 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::{s, Interface, Result};
-use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::*;
-use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Graphics::SizeInt32;
+use windows::core::{s, Interface, Result, HRESULT};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
@@ -23,8 +18,6 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::System::WinRT::Direct3D11::*;
-use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::Magnification::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -217,9 +210,7 @@ struct Consts { rect: [f32; 4], off: [f32; 2], tex: [f32; 2], rad: f32, band: f3
 /// 比较画面是否变化用的层级：每格代表 16×16 像素
 const CELL: u32 = 4;
 
-struct Screen { tex: ID3D11Texture2D, srv: ID3D11ShaderResourceView, small: ID3D11Texture2D, w: u32, h: u32, last: Vec<u8>, pitch: usize }
-struct Cap { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, size: SizeInt32 }
-impl Drop for Cap { fn drop(&mut self) { let _ = self.session.Close(); let _ = self.pool.Close(); } }
+struct BackTex { tex: ID3D11Texture2D, srv: ID3D11ShaderResourceView, w: u32, h: u32 }
 
 fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>> {
     let (mut b, mut err) = (None, None);
@@ -232,72 +223,159 @@ fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<
     }
 }
 
-impl Screen {
-    fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<Screen> {
+impl BackTex {
+    fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<BackTex> {
         let none = windows::core::Error::empty;
         unsafe {
             let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 6, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 };
-            let (mut tex, mut srv, mut small) = (None, None, None);
+            let (mut tex, mut srv) = (None, None);
             dev.CreateTexture2D(&d, None, Some(&mut tex))?;
             let tex = tex.ok_or_else(none)?;
             dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-            dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: (w >> CELL).max(1), Height: (h >> CELL).max(1), MipLevels: 1, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, ..d }, None, Some(&mut small))?;
-            Ok(Screen { tex, srv: srv.ok_or_else(none)?, small: small.ok_or_else(none)?, w, h, last: vec![], pitch: 0 })
+            Ok(BackTex { tex, srv: srv.ok_or_else(none)?, w, h })
         }
-    }
-    /// 换上新画面；返回缩略图里每一格是否变化
-    fn load(&mut self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D) -> Result<Vec<bool>> {
-        unsafe {
-            ctx.CopySubresourceRegion(&self.tex, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: self.w, bottom: self.h, back: 1 }));
-            ctx.GenerateMips(&self.srv);
-            ctx.CopySubresourceRegion(&self.small, 0, 0, 0, 0, &self.tex, CELL, None);
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&self.small, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-            let (cw, ch) = ((self.w >> CELL).max(1) as usize, (self.h >> CELL).max(1) as usize);
-            let mut now = Vec::with_capacity(cw * ch * 4);
-            for y in 0..ch { now.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), cw * 4)); }
-            ctx.Unmap(&self.small, 0);
-            let first = self.last.len() != now.len();
-            let diff = (0..cw * ch).map(|i| first || self.last[i * 4..i * 4 + 3] != now[i * 4..i * 4 + 3]).collect();
-            (self.last, self.pitch) = (now, cw);
-            Ok(diff)
-        }
-    }
-    /// 玻璃后面（外扩折射距离）有没有变化；(ox, oy) 是这块屏的左上角
-    fn touched(&self, diff: &[bool], s: &Slot, (ox, oy): (i32, i32)) -> bool {
-        let (sx, sy) = (s.x - ox, s.y - oy);
-        let (cw, ch) = (self.pitch as i32, (diff.len() / self.pitch.max(1)) as i32);
-        s.shapes.iter().any(|(r, _)| {
-            let c = 1 << CELL;
-            let (l, t) = (((sx + r[0] as i32) / c - 1).clamp(0, cw), ((sy + r[1] as i32) / c - 1).clamp(0, ch));
-            let (e, b) = (((sx + (r[0] + r[2]) as i32) / c + 2).clamp(0, cw), ((sy + (r[1] + r[3]) as i32) / c + 2).clamp(0, ch));
-            (t..b).any(|y| (l..e).any(|x| diff[(y * cw + x) as usize]))
-        })
     }
 }
 
-/// 一块屏的捕获：位置、最新画面、和上一帧相比哪些格子变了
-#[derive(Default)]
-struct Eye { r: RECT, cap: Option<Cap>, screen: Option<Screen>, diff: Vec<bool> }
+fn cell_dim(r: RECT) -> (i32, i32) {
+    let c = (1 << CELL) - 1;
+    (((r.right - r.left + c) >> CELL).max(1), ((r.bottom - r.top + c) >> CELL).max(1))
+}
+
+fn mark_rect(diff: &mut [bool], cw: i32, ch: i32, r: RECT) {
+    if r.right <= r.left || r.bottom <= r.top || cw <= 0 || ch <= 0 { return; }
+    let c = 1 << CELL;
+    let (x0, y0) = ((r.left / c).clamp(0, cw), (r.top / c).clamp(0, ch));
+    let (x1, y1) = (((r.right + c - 1) / c).clamp(0, cw), ((r.bottom + c - 1) / c).clamp(0, ch));
+    for y in y0..y1 {
+        let row = (y * cw) as usize;
+        for x in x0..x1 {
+            diff[row + x as usize] = true;
+        }
+    }
+}
+
+/// 玻璃后面（外扩折射距离）有没有变化；(sx, sy) 是相对屏幕左上角的坐标
+fn shapes_touched(diff: &[bool], cw: i32, (sx, sy): (i32, i32), shapes: &[([f32; 4], f32)]) -> bool {
+    if diff.is_empty() || cw <= 0 { return false; }
+    let ch = diff.len() as i32 / cw;
+    let c = 1 << CELL;
+    shapes.iter().any(|(r, _)| {
+        let (l, t) = (((sx + r[0] as i32) / c - 1).clamp(0, cw), ((sy + r[1] as i32) / c - 1).clamp(0, ch));
+        let (e, b) = (((sx + (r[0] + r[2]) as i32) / c + 2).clamp(0, cw), ((sy + (r[1] + r[3]) as i32) / c + 2).clamp(0, ch));
+        (t..b).any(|y| (l..e).any(|x| diff[(y * cw + x) as usize]))
+    })
+}
+
+fn cell_touched(diff: &[bool], cw: i32, s: &Slot, (ox, oy): (i32, i32)) -> bool {
+    shapes_touched(diff, cw, (s.x - ox, s.y - oy), &s.shapes)
+}
+
+/// DXGI 桌面复制：只用来检查哪些区域有画面变化，不触发系统的红/黄录屏边框
+struct Dupl {
+    dupl: IDXGIOutputDuplication,
+    _dev: ID3D11Device,
+    first: bool,
+    dirty: Vec<RECT>,
+    moves: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+}
+
+impl Dupl {
+    fn new(dev: &ID3D11Device, mon: isize) -> Result<Dupl> {
+        unsafe {
+            let dxgi: IDXGIDevice = dev.cast()?;
+            let my_adp: IDXGIAdapter1 = dxgi.GetAdapter()?.cast()?;
+            let my_luid = my_adp.GetDesc1()?.AdapterLuid;
+            let fac: IDXGIFactory1 = my_adp.GetParent()?;
+            let mut ai = 0;
+            while let Ok(adp) = fac.EnumAdapters1(ai) {
+                ai += 1;
+                let mut oi = 0;
+                while let Ok(out) = adp.EnumOutputs(oi) {
+                    oi += 1;
+                    if out.GetDesc()?.Monitor != HMONITOR(mon as _) { continue; }
+                    let luid = adp.GetDesc1()?.AdapterLuid;
+                    let cap_dev = if (luid.LowPart, luid.HighPart) == (my_luid.LowPart, my_luid.HighPart) {
+                        dev.clone()
+                    } else {
+                        let mut d = None;
+                        D3D11CreateDevice(Some(&adp.cast::<IDXGIAdapter>()?), D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d), None, None)?;
+                        d.ok_or_else(windows::core::Error::empty)?
+                    };
+                    let dupl = out.cast::<IDXGIOutput1>()?.DuplicateOutput(&cap_dev)?;
+                    return Ok(Dupl { dupl, _dev: cap_dev, first: true, dirty: vec![], moves: vec![] });
+                }
+            }
+            Err(windows::core::Error::empty())
+        }
+    }
+
+    fn poll(&mut self, cw: i32, ch: i32) -> std::result::Result<Option<Vec<bool>>, HRESULT> {
+        struct Release<'a>(&'a IDXGIOutputDuplication);
+        impl Drop for Release<'_> { fn drop(&mut self) { unsafe { let _ = self.0.ReleaseFrame(); } } }
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res = None;
+        if let Err(e) = unsafe { self.dupl.AcquireNextFrame(0, &mut info, &mut res) } {
+            if e.code() == DXGI_ERROR_WAIT_TIMEOUT { return Ok(None); }
+            return Err(e.code());
+        }
+        let _rel = Release(&self.dupl);
+        drop(res);
+        SEEN.fetch_add(1, Relaxed);
+        if self.first {
+            self.first = false;
+            return Ok(Some(vec![true; (cw * ch) as usize]));
+        }
+        if info.LastPresentTime == 0 && info.TotalMetadataBufferSize == 0 {
+            return Ok(None);
+        }
+        let mut diff = vec![false; (cw * ch) as usize];
+        if info.TotalMetadataBufferSize == 0 {
+            diff.fill(true);
+            return Ok(Some(diff));
+        }
+        unsafe {
+            let need_m = (info.TotalMetadataBufferSize as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).max(1);
+            if self.moves.len() < need_m { self.moves.resize(need_m, DXGI_OUTDUPL_MOVE_RECT::default()); }
+            let mut mb = 0u32;
+            if self.dupl.GetFrameMoveRects((self.moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32, self.moves.as_mut_ptr(), &mut mb).is_ok() {
+                for m in &self.moves[..mb as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()] {
+                    let (w, h) = (m.DestinationRect.right - m.DestinationRect.left, m.DestinationRect.bottom - m.DestinationRect.top);
+                    mark_rect(&mut diff, cw, ch, RECT { left: m.SourcePoint.x, top: m.SourcePoint.y, right: m.SourcePoint.x + w, bottom: m.SourcePoint.y + h });
+                    mark_rect(&mut diff, cw, ch, m.DestinationRect);
+                }
+            }
+            let need_d = (info.TotalMetadataBufferSize as usize / size_of::<RECT>()).max(1);
+            if self.dirty.len() < need_d { self.dirty.resize(need_d, RECT::default()); }
+            let mut db = 0u32;
+            if self.dupl.GetFrameDirtyRects((self.dirty.len() * size_of::<RECT>()) as u32, self.dirty.as_mut_ptr(), &mut db).is_ok() {
+                for r in &self.dirty[..db as usize / size_of::<RECT>()] {
+                    mark_rect(&mut diff, cw, ch, *r);
+                }
+            }
+            if mb == 0 && db == 0 && info.LastPresentTime != 0 {
+                diff.fill(true);
+            }
+        }
+        Ok(Some(diff))
+    }
+}
+
+/// 一块屏的监视状态：位置、网格大小、桌面复制与上一帧变更格子
+struct Eye { r: RECT, cw: i32, dupl: Option<Dupl>, screen: Option<BackTex>, diff: Vec<bool>, retry_at: Option<Instant>, last_dirty: Instant }
+impl Eye {
+    fn new(mon: isize) -> Eye {
+        let r = area_of(mon);
+        let (cw, _) = cell_dim(r);
+        Eye { r, cw, dupl: None, screen: None, diff: vec![], retry_at: None, last_dirty: Instant::now() }
+    }
+}
 /// 玻璃的中心在哪块屏上
 fn eye_of(q: &Slot) -> isize { unsafe { MonitorFromPoint(POINT { x: q.x + q.w / 2, y: q.y + q.h / 2 }, MONITOR_DEFAULTTONEAREST) }.0 as isize }
 fn area_of(m: isize) -> RECT {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { let _ = GetMonitorInfoW(HMONITOR(m as _), &mut i); }
     i.rcMonitor
-}
-
-fn capture(winrt: &IDirect3DDevice, ev: isize, mon: isize) -> Result<Cap> {
-    let f = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem = unsafe { f.CreateForMonitor(HMONITOR(mon as _))? };
-    let size = item.Size()?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
-    pool.FrameArrived(&TypedEventHandler::new(move |_, _| { unsafe { let _ = SetEvent(HANDLE(ev as _)); } Ok(()) }))?;
-    let session = pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    session.SetIsBorderRequired(false)?;
-    session.StartCapture()?;
-    Ok(Cap { pool, session, size })
 }
 
 /// 取景器：取屏幕上一块的画面，不含 KIN 里的窗口。每次约等一个显示帧
@@ -356,7 +434,7 @@ impl Finder {
 impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.host); let _ = MagUninitialize(); } } }
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
-struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool }
+struct Seen { back: BackTex, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool }
 /// 突然取到的黑画面，持续这么久才当真
 const DOUBT: Duration = Duration::from_millis(400);
 /// 画面有一半以上是纯黑。放大镜接口偶尔会把窗口后面的内容取成黑的，直接显示出来就是闪一下
@@ -366,13 +444,13 @@ fn black(px: &[u8]) -> bool {
     n > 0 && k * 2 >= n
 }
 /// 取景范围：玻璃外扩一圈，给模糊采样留余地；不超出所在的屏 b
-fn reach(q: &Slot, b: &RECT) -> RECT {
+fn reach(q: &Slot, b: &RECT, pad_x: i32) -> RECT {
     let f = |i: usize, far: bool| q.shapes.iter().map(move |(r, _)| if far { r[i] + r[i + 2] } else { r[i] });
     let m = 40.0;
-    let lo = |v: f32, o: i32, (a, z): (i32, i32)| (o + (v - m) as i32).clamp(a, z);
-    let hi = |v: f32, o: i32, (a, z): (i32, i32)| (o + (v + m) as i32).clamp(a, z);
+    let lo = |v: f32, o: i32, ex: i32, (a, z): (i32, i32)| (o + (v - m) as i32 - ex).clamp(a, z);
+    let hi = |v: f32, o: i32, ex: i32, (a, z): (i32, i32)| (o + (v + m) as i32 + ex).clamp(a, z);
     let (w, h) = ((b.left, b.right), (b.top, b.bottom));
-    RECT { left: lo(f(0, false).fold(f32::MAX, f32::min), q.x, w), top: lo(f(1, false).fold(f32::MAX, f32::min), q.y, h), right: hi(f(0, true).fold(0.0, f32::max), q.x, w), bottom: hi(f(1, true).fold(0.0, f32::max), q.y, h) }
+    RECT { left: lo(f(0, false).fold(f32::MAX, f32::min), q.x, pad_x, w), top: lo(f(1, false).fold(f32::MAX, f32::min), q.y, 0, h), right: hi(f(0, true).fold(0.0, f32::max), q.x, pad_x, w), bottom: hi(f(1, true).fold(0.0, f32::max), q.y, 0, h) }
 }
 fn within(a: &RECT, b: &RECT) -> bool { a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom }
 
@@ -381,7 +459,6 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
     let alive = || CORE.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen);
     unsafe {
         let ctx = dev.GetImmediateContext()?;
-        let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>()?)?.cast()?;
         let (v, p) = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);
         let (mut vs, mut ps, mut sm, mut cb) = (None, None, None, None);
         dev.CreateVertexShader(&v, None, Some(&mut vs))?;
@@ -403,20 +480,28 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
         let mut doubt: HashMap<usize, Instant> = HashMap::new();
         let (mut idle, mut drawn) = (Instant::now(), Instant::now() - Duration::from_secs(1));
         let mut retry_first_frame = false;
+        let mut fallback_poll = Instant::now();
         loop {
             // 有推迟的取景就按时醒来；取景器是窗口，消息要及时处理，否则会拖住系统广播
             let nap = seen.values().filter(|s| s.due).map(|s| s.wait.saturating_sub(s.at.elapsed()).as_millis() as u32 + 1).min().unwrap_or(if eyes.is_empty() { INFINITE } else { 1000 });
-            let nap = if doubt.is_empty() { nap } else { nap.min(16) };
+            let nap = if doubt.is_empty() { nap } else { nap.min(10) };
+            let nap = if !eyes.is_empty() {
+                if eyes.values().any(|e| e.dupl.is_some()) {
+                    let active = eyes.values().any(|e| e.last_dirty.elapsed() < Duration::from_millis(300));
+                    nap.min(if active { 8 } else { 20 })
+                } else {
+                    nap.min(100)
+                }
+            } else { nap };
             // 首次取景失败时还没有 Seen 来安排重试。静止桌面可能一直没有新帧。
-            let nap = if retry_first_frame { nap.min(120) } else { nap };
+            let nap = if retry_first_frame { nap.min(80) } else { nap };
             retry_first_frame = false;
             MsgWaitForMultipleObjects(Some(&[HANDLE(ev as _)]), false, nap, QS_ALLINPUT);
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
             if !alive() { return Ok(()); }
-            // 高刷新率屏幕上也不超过每秒 60 次
             let gap = drawn.elapsed();
-            if gap < Duration::from_millis(15) { std::thread::sleep(Duration::from_millis(15) - gap); }
+            if gap < Duration::from_millis(8) { crate::sys::sleep_ms((8 - gap.as_millis() as u32).max(1)); }
 
             let live: Vec<Slot> = {
                 let mut v = SLOTS.lock().unwrap();
@@ -437,39 +522,43 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             // 只看有玻璃的屏
             let at: Vec<isize> = live.iter().map(eye_of).collect();
             eyes.retain(|m, _| at.contains(m));
-            for m in &at { eyes.entry(*m).or_insert_with(|| Eye { r: area_of(*m), ..Default::default() }).diff.clear(); }
+            for m in &at {
+                let e = eyes.entry(*m).or_insert_with(|| Eye::new(*m));
+                e.diff.clear();
+            }
             #[cfg(feature = "shot")]
             for e in eyes.values_mut().filter(|e| e.screen.is_none() && std::env::var_os("DESKGLAZE_WALL").is_some()) {
                 // 自检用指定的图片代替真实屏幕
                 let (w, h) = (e.r.right - e.r.left, e.r.bottom - e.r.top);
                 if let Some(px) = crate::wall::picture(w, h) {
-                    let mut t = None;
-                    dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() }, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: w as u32 * 4, SysMemSlicePitch: 0 }), Some(&mut t))?;
-                    let mut sc = Screen::new(dev, w as u32, h as u32)?;
-                    e.diff = sc.load(&ctx, &t.ok_or_else(none)?)?;
+                    let sc = BackTex::new(dev, w as u32, h as u32)?;
+                    ctx.UpdateSubresource(&sc.tex, 0, None, px.as_ptr() as _, w as u32 * 4, 0);
+                    ctx.GenerateMips(&sc.srv);
+                    let (_, ch) = cell_dim(e.r);
+                    e.diff = vec![true; (e.cw * ch) as usize];
                     e.screen = Some(sc);
                 }
             }
             let fake = cfg!(feature = "shot") && std::env::var_os("DESKGLAZE_WALL").is_some();
+            let poll_fallback = fallback_poll.elapsed() >= Duration::from_millis(120);
+            if poll_fallback { fallback_poll = Instant::now(); }
             for (m, e) in eyes.iter_mut().filter(|_| !fake) {
-                if e.cap.is_none() { e.cap = Some(capture(&winrt, ev, *m)?); }
-                let c = e.cap.as_mut().unwrap();
-                // 只要最新的一帧
-                let mut newest = None;
-                while let Ok(f) = c.pool.TryGetNextFrame() { newest = Some(f); SEEN.fetch_add(1, Relaxed); }
-                if let Some(f) = newest {
-                    let n = f.ContentSize()?;
-                    let src: ID3D11Texture2D = f.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
-                    if (n.Width, n.Height) != (c.size.Width, c.size.Height) && n.Width > 0 && n.Height > 0 {
-                        c.size = n;
-                        e.screen = None;
-                        let _ = f.Close();
-                        c.pool.Recreate(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, n)?;
-                        continue;
+                if e.dupl.is_none() && e.retry_at.is_none_or(|t| Instant::now() >= t) {
+                    match Dupl::new(dev, *m) {
+                        Ok(d) => { e.dupl = Some(d); e.retry_at = None; }
+                        Err(_) => { e.retry_at = Some(Instant::now() + Duration::from_secs(2)); }
                     }
-                    if e.screen.is_none() { e.screen = Some(Screen::new(dev, n.Width as u32, n.Height as u32)?); }
-                    e.diff = e.screen.as_mut().unwrap().load(&ctx, &src)?;
-                    let _ = f.Close();
+                }
+                let (_, ch) = cell_dim(e.r);
+                if let Some(d) = &mut e.dupl {
+                    match d.poll(e.cw, ch) {
+                        Ok(Some(diff)) => { e.diff = diff; e.last_dirty = Instant::now(); }
+                        Ok(None) => {}
+                        Err(_) => { e.dupl = None; e.retry_at = Some(Instant::now() + Duration::from_millis(80)); }
+                    }
+                } else if poll_fallback {
+                    // 桌面复制暂时不可用时温和轮询取景，不退回会触发系统红框的 WGC
+                    e.diff = vec![true; (e.cw * ch) as usize];
                 }
             }
             let mut fresh: Vec<usize> = vec![];
@@ -478,10 +567,10 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 let fi = find.as_mut().unwrap();
                 for (q, m) in live.iter().zip(&at) {
                     let e = &eyes[m];
-                    let Some(sc) = &e.screen else { continue };
-                    let need = reach(q, &e.r);
+                    if e.dupl.is_none() && e.retry_at.is_none() && e.diff.is_empty() { continue; }
+                    let need = reach(q, &e.r, 0);
                     if need.right <= need.left || need.bottom <= need.top { continue; }
-                    let touched = !e.diff.is_empty() && sc.touched(&e.diff, q, (e.r.left, e.r.top));
+                    let touched = !e.diff.is_empty() && cell_touched(&e.diff, e.cw, q, (e.r.left, e.r.top));
                     let old = seen.get_mut(&q.id).filter(|s| within(&need, &s.r));
                     let (r, wait) = match old {
                         Some(s) => {
@@ -489,13 +578,13 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                             if !s.due || s.at.elapsed() < s.wait { continue; }
                             (s.r, s.wait)
                         }
-                        None => (need, Duration::ZERO),
+                        None => (reach(q, &e.r, 48), Duration::ZERO),
                     };
                     let ok = fi.take(r)?;
                     if ok && VIEW.with(|v| black(&v.borrow().2)) && !seen.get(&q.id).is_some_and(|s| black(&s.px)) {
                         if doubt.entry(q.id).or_insert_with(Instant::now).elapsed() < DOUBT {
                             // 留着上一帧，马上再取；新面板还没有上一帧，就先不画玻璃
-                            if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), Duration::from_millis(16), true); }
+                            if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), Duration::from_millis(10), true); }
                             continue;
                         }
                     }
@@ -503,13 +592,13 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     if !ok && q.first_frame.pending { retry_first_frame = true; }
                     let same = !ok || VIEW.with(|v| seen.get(&q.id).is_some_and(|s| s.r == r && s.px == v.borrow().2));
                     if same {
-                        let wait = (wait * 2).clamp(Duration::from_millis(16), Duration::from_millis(120));
+                        let wait = (wait * 2).clamp(Duration::from_millis(12), Duration::from_millis(100));
                         if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), wait, !ok); }
                         continue;
                     }
                     // 每块玻璃只存自己附近的一小片，不占整屏的显存
                     let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-                    let (back, mut px) = match seen.remove(&q.id) { Some(s) if (s.back.w, s.back.h) == (w, h) => (s.back, s.px), _ => (Screen::new(dev, w, h)?, vec![]) };
+                    let (back, mut px) = match seen.remove(&q.id) { Some(s) if (s.back.w, s.back.h) == (w, h) => (s.back, s.px), _ => (BackTex::new(dev, w, h)?, vec![]) };
                     VIEW.with(|v| std::mem::swap(&mut px, &mut v.borrow_mut().2));
                     ctx.UpdateSubresource(&back.tex, 0, None, px.as_ptr() as _, w * 4, 0);
                     ctx.GenerateMips(&back.srv);
@@ -520,14 +609,16 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
 
             for (q, m) in live.iter().zip(&at) {
                 let e = &eyes[m];
-                let Some(sc) = &e.screen else { continue };
                 let (back, ox, oy) = match seen.get(&q.id) {
-                    Some(s) if !q.first_frame.pending || within(&reach(q, &e.r), &s.r) => (&s.back, s.r.left, s.r.top),
-                    None if fake => (sc, e.r.left, e.r.top),
+                    Some(s) if !q.first_frame.pending || within(&reach(q, &e.r, 0), &s.r) => (&s.back, s.r.left, s.r.top),
+                    None if fake => {
+                        let Some(sc) = &e.screen else { continue };
+                        (sc, e.r.left, e.r.top)
+                    }
                     _ => continue,
                 };
                 if !q.first_frame.pending && !q.dirty && sizes.contains_key(&q.id) && !fresh.contains(&q.id)
-                    && !(fake && !e.diff.is_empty() && sc.touched(&e.diff, q, (e.r.left, e.r.top))) {
+                    && !(fake && !e.diff.is_empty() && cell_touched(&e.diff, e.cw, q, (e.r.left, e.r.top))) {
                     continue;
                 }
                 let size = (q.w as u32, q.h as u32);
@@ -629,5 +720,13 @@ mod tests {
         // 深色主题不是纯黑；边上露出一点别的内容仍算黑
         assert!(!black(&fill(18, 20_000)));
         assert!(black(&[fill(240, 5_000), fill(0, 15_000)].concat()) && !black(&[fill(240, 15_000), fill(0, 5_000)].concat()));
+    }
+    #[test]
+    fn dirty_rects_touch_slot() {
+        let mut diff = vec![false; 10 * 8];
+        mark_rect(&mut diff, 10, 8, RECT { left: 32, top: 48, right: 64, bottom: 64 });
+        assert!(diff[3 * 10 + 2] && diff[3 * 10 + 3] && !diff[0]);
+        assert!(shapes_touched(&diff, 10, (16, 48), &[([0.0, 0.0, 40.0, 32.0], 8.0)]));
+        assert!(!shapes_touched(&diff, 10, (0, 0), &[([120.0, 0.0, 40.0, 32.0], 8.0)]));
     }
 }

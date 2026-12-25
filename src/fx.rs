@@ -1,21 +1,15 @@
 //! 窗口动画：神奇效果（打开、关闭、最小化、还原）与拖动晃动。
-//! 不注入别的进程：用系统的窗口捕获取得画面，在鼠标穿透的覆盖层上做网格变形。
+//! 不注入别的进程：用系统的窗口快照取得画面（不触发录屏黄色边框），在鼠标穿透的覆盖层上做网格变形。
 //! 动画期间真窗口临时变透明并打上标记，任何异常退出后都由 rescue() 恢复。
 //! 独立线程；显卡资源只在需要时创建，空闲几秒后全部释放。
 use crate::config::log;
 use crate::tasks::{self, hw};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::*;
-use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{s, w, Interface, Result, BOOL, PCWSTR};
-use windows::Graphics::Capture::*;
-use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
@@ -25,9 +19,11 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::*;
-use windows::Win32::System::WinRT::Direct3D11::*;
-use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -66,6 +62,7 @@ pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
 }
 pub fn stop() {
     if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); }
+    CACHE.lock().unwrap().clear();
     rescue();
 }
 /// 恢复所有仍处于透明状态的窗口（上次异常退出留下的也包括在内）
@@ -170,7 +167,8 @@ fn fade(h: HWND, on: bool) -> bool {
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
         SetWindowLongW(h, GWL_EXSTYLE, style(h) & !(WS_EX_LAYERED.0 as i32));
         let _ = RemovePropW(h, MARK);
-        let _ = RedrawWindow(Some(h), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
     }
     false
 }
@@ -256,7 +254,7 @@ static HELD: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
 static PREP: Mutex<Vec<(isize, Instant, bool)>> = Mutex::new(Vec::new());
 /// 这么久还没显示就不再等，恢复原样
 const WAIT: Duration = Duration::from_secs(4);
-const HOLD: Duration = Duration::from_millis(400);
+const HOLD: Duration = Duration::from_millis(550);
 /// 露面后超过这么久才轮到我们，就不再藏了
 const LATE: u32 = 10;
 
@@ -265,8 +263,9 @@ pub fn arm(on: bool) { ARMED.store(on, Ordering::Relaxed); }
 pub fn hush() { HUSH.store(unsafe { GetTickCount64() } + 1500, Ordering::Relaxed); }
 pub fn eye(ui: HWND) {
     if EYE.swap(ui.0 as isize, Ordering::Relaxed) != 0 { return; }
+    let _ = std::thread::Builder::new().name("sh".into()).stack_size(256 * 1024).spawn(|| { let _ = shaders(); });
     let _ = std::thread::Builder::new().name("eye".into()).stack_size(256 * 1024).spawn(|| unsafe {
-        let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(born), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
@@ -316,7 +315,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     if obj != 0 || child != 0 || h.0.is_null() { return; }
     let id = h.0 as isize;
     if ev != EVENT_OBJECT_SHOW {
-        if ev == EVENT_OBJECT_DESTROY { SHY.lock().unwrap().retain(|x| *x != id); PREP.lock().unwrap().retain(|x| x.0 != id); return; }
+        if ev == EVENT_OBJECT_DESTROY { SHY.lock().unwrap().retain(|x| *x != id); PREP.lock().unwrap().retain(|x| x.0 != id); cache_drop(id); return; }
         // 刚创建或刚隐藏。已经在显示的来不及了
         if ARMED.load(Ordering::Relaxed) && !IsWindowVisible(h).as_bool() && maybe_main(h) && !shy(h) && quiet(h, true) {
             let mut v = PREP.lock().unwrap();
@@ -378,9 +377,11 @@ const MAX_V: usize = 102 * 6 * 6;
 struct Gpu {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    winrt: IDirect3DDevice,
     vb: ID3D11Buffer,
     cb: ID3D11Buffer,
+    cap_dc: HDC,
+    cap_bmp: Cell<(HBITMAP, *mut u8, i32, i32)>,
+    scratch: RefCell<Vec<u8>>,
     // 覆盖层
     hwnd: HWND,
     chain: IDXGISwapChain1,
@@ -389,7 +390,16 @@ struct Gpu {
     area: RECT,
     up: Cell<bool>,
 }
-impl Drop for Gpu { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); } } }
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let bmp = self.cap_bmp.get().0;
+            if !bmp.is_invalid() { let _ = DeleteObject(bmp.into()); }
+            if !self.cap_dc.is_invalid() { let _ = DeleteDC(self.cap_dc); }
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
 
 fn screen() -> RECT {
     let g = |i| unsafe { GetSystemMetrics(i) };
@@ -406,6 +416,14 @@ fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<
     }
 }
 
+static SHADERS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+fn shaders() -> Result<&'static (Vec<u8>, Vec<u8>)> {
+    if let Some(s) = SHADERS.get() { return Ok(s); }
+    let s = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);
+    let _ = SHADERS.set(s);
+    Ok(SHADERS.get().unwrap())
+}
+
 impl Gpu {
     fn new() -> Result<Gpu> {
         let none = windows::core::Error::empty;
@@ -414,13 +432,12 @@ impl Gpu {
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx) = (dev.ok_or_else(none)?, ctx.ok_or_else(none)?);
             let dxgi: IDXGIDevice = dev.cast()?;
-            let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            let (v, p) = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);
+            let (v, p) = shaders()?;
             let (mut vs, mut ps, mut il, mut sm, mut bl) = (None, None, None, None, None);
-            dev.CreateVertexShader(&v, None, Some(&mut vs))?;
-            dev.CreatePixelShader(&p, None, Some(&mut ps))?;
+            dev.CreateVertexShader(v, None, Some(&mut vs))?;
+            dev.CreatePixelShader(p, None, Some(&mut ps))?;
             let e = |n, off| D3D11_INPUT_ELEMENT_DESC { SemanticName: n, Format: DXGI_FORMAT_R32G32_FLOAT, AlignedByteOffset: off, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() };
-            dev.CreateInputLayout(&[e(s!("POSITION"), 0), e(s!("TEXCOORD"), 8)], &v, Some(&mut il))?;
+            dev.CreateInputLayout(&[e(s!("POSITION"), 0), e(s!("TEXCOORD"), 8)], v, Some(&mut il))?;
             dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sm))?;
             // 预乘透明度混合
             let mut bd = D3D11_BLEND_DESC::default();
@@ -467,7 +484,12 @@ impl Gpu {
             ctx.OMSetBlendState(bl.as_ref(), None, u32::MAX);
             ctx.RSSetState(rs.as_ref());
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
-            Ok(Gpu { dev, ctx, winrt, vb, cb, hwnd, chain, rtv, _comp: comp, area, up: Cell::new(false) })
+            let cap_dc = CreateCompatibleDC(None);
+            if cap_dc.is_invalid() {
+                let _ = DestroyWindow(hwnd);
+                return Err(none());
+            }
+            Ok(Gpu { dev, ctx, vb, cb, cap_dc, cap_bmp: Cell::new((HBITMAP::default(), std::ptr::null_mut(), 0, 0)), scratch: RefCell::new(Vec::new()), hwnd, chain, rtv, _comp: comp, area, up: Cell::new(false) })
         }
     }
 
@@ -481,10 +503,76 @@ impl Gpu {
         Ok(())
     }
 
-    /// 画一帧并等待显示器刷新。pad 是网格向外多画的像素，用于抗锯齿边缘和阴影
-    fn draw(&self, c: &Cap, (cols, rows): (usize, usize), pad: f32, radius: f32, shade: f32, alpha: f32, pos: impl Fn(f32, f32) -> (f32, f32)) -> Result<()> {
-        let Some((_, srv, tw, th)) = &c.tex else { return Ok(()) };
-        let (w, h) = (c.size.0 as f32, c.size.1 as f32);
+    /// 复用或重建抓帧用的 DIB 位图，返回 (像素指针, 行像素步长)
+    fn dib(&self, ww: i32, wh: i32) -> Result<(*mut u8, i32)> {
+        let (old, ptr, bw, bh) = self.cap_bmp.get();
+        if !old.is_invalid() && !ptr.is_null() && bw >= ww && bh >= wh && (bw as i64 * bh as i64) <= (ww as i64 * wh as i64 * 3) {
+            unsafe { std::ptr::write_bytes(ptr, 0, (bw * wh * 4) as usize); }
+            return Ok((ptr, bw));
+        }
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: ww, biHeight: -wh, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        unsafe {
+            let bmp = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            if bits.is_null() { let _ = DeleteObject(bmp.into()); return Err(windows::core::Error::empty()); }
+            SelectObject(self.cap_dc, bmp.into());
+            if !old.is_invalid() { let _ = DeleteObject(old.into()); }
+            self.cap_bmp.set((bmp, bits as *mut u8, ww, wh));
+            Ok((bits as *mut u8, ww))
+        }
+    }
+
+    fn upload_raw(&self, orig: (i32, i32), (tw, th): (i32, i32), ptr: *const u8, pitch: u32) -> Result<Tex> {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: tw as u32, Height: th as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: ptr as _, SysMemPitch: pitch, SysMemSlicePitch: 0 };
+        let (mut t, mut v) = (None, None);
+        unsafe {
+            self.dev.CreateTexture2D(&d, Some(&init), Some(&mut t))?;
+            let t = t.ok_or_else(windows::core::Error::empty)?;
+            self.dev.CreateShaderResourceView(&t, None, Some(&mut v))?;
+            Ok(Tex { _tex: t, srv: v.ok_or_else(windows::core::Error::empty)?, size: orig })
+        }
+    }
+
+    fn upload(&self, c: &Cached) -> Result<Tex> {
+        let mut px = self.scratch.borrow_mut();
+        rle_decode(&c.rle, (c.size.0 * c.size.1 * 4) as usize, &mut px);
+        self.upload_raw(c.orig, c.size, px.as_ptr(), c.size.0 as u32 * 4)
+    }
+
+    /// 抓取窗口可见区域的画面；不触发系统录屏黄框
+    fn snap(&self, h: HWND, keep_cache: bool) -> Result<Grab> {
+        if unsafe { IsHungAppWindow(h) }.as_bool() || !awake(h, 40) { return Ok(Grab::Unsupported); }
+        let (mut wr, mut ef) = (RECT::default(), RECT::default());
+        unsafe {
+            if GetWindowRect(h, &mut wr).is_err() { return Ok(Grab::Unsupported); }
+            if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_err() { return Ok(Grab::Unsupported); }
+        }
+        let Some((ww, wh, ox, oy, cw, ch)) = crop_bounds(wr, ef) else { return Ok(Grab::Unsupported) };
+        let (bits, bw) = self.dib(ww, wh)?;
+        let ok = unsafe { PrintWindow(h, self.cap_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) };
+        if !ok.as_bool() { return Ok(Grab::Unsupported); }
+        let buf = unsafe { std::slice::from_raw_parts(bits, (bw * wh * 4) as usize) };
+        let (has_alpha, has_color) = scan_snap(buf, bw as usize, ox as usize, oy as usize, cw as usize, ch as usize);
+        if !has_alpha || !has_color { return Ok(Grab::Unready); }
+        let ptr = unsafe { bits.add((oy * bw + ox) as usize * 4) };
+        let tex = self.upload_raw((cw, ch), (cw, ch), ptr, bw as u32 * 4)?;
+        let cached = keep_cache.then(|| {
+            let (size, rle) = pack_pixels(buf, bw as usize, ox as usize, oy as usize, cw as usize, ch as usize);
+            Cached { id: h.0 as isize, orig: (cw, ch), size, rle }
+        });
+        Ok(Grab::Ok(tex, cached))
+    }
+
+    /// 画一帧；sync=1 等待显示器刷新，sync=0 立即提交。pad 是网格向外多画的像素，用于抗锯齿边缘和阴影
+    fn draw(&self, t: &Tex, (cols, rows): (usize, usize), pad: f32, radius: f32, shade: f32, alpha: f32, sync: u32, pos: impl Fn(f32, f32) -> (f32, f32)) -> Result<()> {
+        let (w, h) = (t.size.0 as f32, t.size.1 as f32);
         let (aw, ah) = ((self.area.right - self.area.left) as f32, (self.area.bottom - self.area.top) as f32);
         let (pu, pv) = (pad / w, pad / h);
         // 外圈单独占一格，内部均匀
@@ -501,15 +589,15 @@ impl Gpu {
         debug_assert!(out.len() <= MAX_V);
         out.truncate(MAX_V);
         self.fill(&self.vb, &out)?;
-        self.fill(&self.cb, &[Consts { size: [w, h], scale: [w / *tw as f32, h / *th as f32], radius, shade, alpha, soft: pad }])?;
+        self.fill(&self.cb, &[Consts { size: [w, h], scale: [1.0, 1.0], radius, shade, alpha, soft: pad }])?;
         unsafe {
             self.ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&self.rtv, &[0.0; 4]);
-            self.ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+            self.ctx.PSSetShaderResources(0, Some(&[Some(t.srv.clone())]));
             self.ctx.Draw(out.len() as u32, 0);
             #[cfg(feature = "shot")]
             probe::frame(self);
-            self.chain.Present(1, DXGI_PRESENT(0)).ok()
+            self.chain.Present(sync, DXGI_PRESENT(0)).ok()
         }
     }
     /// 放到指定窗口之后（下方）；None 表示置顶
@@ -530,58 +618,156 @@ impl Gpu {
     }
 }
 
-/// 一个窗口的实时画面
-struct Cap { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, asked: SizeInt32, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32) }
-impl Drop for Cap { fn drop(&mut self) { let _ = self.session.Close(); let _ = self.pool.Close(); } }
-impl Cap {
-    fn new(g: &Gpu, h: HWND) -> Result<Cap> {
-        let f = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { f.CreateForWindow(h)? };
-        let asked = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&g.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, asked)?;
-        let session = pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsCursorCaptureEnabled(false);
-        // 去不掉黄色边框的旧系统上不做动画，免得难看
-        session.SetIsBorderRequired(false)?;
-        session.StartCapture()?;
-        Ok(Cap { pool, session, asked, tex: None, size: (0, 0) })
+const PW_RENDERFULLCONTENT: u32 = 2;
+
+/// 窗口纹理（物理帧尺寸用于圆角裁剪，纹理自带 UV 采样范围 [0..1]）
+struct Tex { _tex: ID3D11Texture2D, srv: ID3D11ShaderResourceView, size: (i32, i32) }
+
+enum Grab { Ok(Tex, Option<Cached>), Unready, Unsupported }
+
+struct Cached { id: isize, orig: (i32, i32), size: (i32, i32), rle: Vec<u8> }
+const CACHE_MAX: usize = 12;
+const CACHE_BYTES: usize = 48 << 20;
+const CACHE_ONE_MAX: usize = 10 << 20;
+static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+
+fn cache_drop(id: isize) { CACHE.lock().unwrap().retain(|c| c.id != id); }
+fn cache_put(c: Cached) {
+    if c.rle.len() > CACHE_BYTES { return; }
+    let mut v = CACHE.lock().unwrap();
+    v.retain(|x| x.id != c.id && unsafe { IsWindow(Some(hw(x.id))).as_bool() && IsIconic(hw(x.id)).as_bool() });
+    v.push(c);
+    while v.len() > CACHE_MAX || v.iter().map(|x| x.rle.len()).sum::<usize>() > CACHE_BYTES {
+        v.remove(0);
     }
-    /// 有新画面就取来；返回是否已有画面
-    fn poll(&mut self, g: &Gpu) -> Result<bool> {
-        while let Ok(f) = self.pool.TryGetNextFrame() {
-            let n = f.ContentSize()?;
-            let a: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
-            unsafe {
-                let t: ID3D11Texture2D = a.GetInterface()?;
-                let mut d = D3D11_TEXTURE2D_DESC::default();
-                t.GetDesc(&mut d);
-                if self.tex.as_ref().is_none_or(|x| (x.2, x.3) != (d.Width, d.Height)) {
-                    (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, D3D11_USAGE_DEFAULT, 0);
-                    let (mut c, mut v) = (None, None);
-                    g.dev.CreateTexture2D(&d, None, Some(&mut c))?;
-                    let c = c.ok_or_else(windows::core::Error::empty)?;
-                    g.dev.CreateShaderResourceView(&c, None, Some(&mut v))?;
-                    self.tex = Some((c, v.ok_or_else(windows::core::Error::empty)?, d.Width, d.Height));
-                }
-                if let Some(x) = &self.tex { g.ctx.CopyResource(&x.0, &t); }
-                self.size = (n.Width.min(d.Width as i32).max(1), n.Height.min(d.Height as i32).max(1));
-            }
-            let _ = f.Close();
-            if (n.Width, n.Height) != (self.asked.Width, self.asked.Height) && n.Width > 0 && n.Height > 0 {
-                self.asked = n;
-                self.pool.Recreate(&g.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, n)?;
+}
+fn cache_take(id: isize, (w, h): (i32, i32)) -> Option<Cached> {
+    let mut v = CACHE.lock().unwrap();
+    let i = v.iter().position(|c| c.id == id && (c.orig.0 - w).abs() <= 2 && (c.orig.1 - h).abs() <= 2)?;
+    Some(v.remove(i))
+}
+
+/// 由 GetWindowRect 与 DWMWA_EXTENDED_FRAME_BOUNDS 计算裁剪参数：(总宽, 总高, 左偏移, 上偏移, 宽, 高)
+fn crop_bounds(wr: RECT, ef: RECT) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+    let ox = (ef.left - wr.left).clamp(0, ww.max(0));
+    let oy = (ef.top - wr.top).clamp(0, wh.max(0));
+    let cw = (ef.right - ef.left).clamp(0, (ww - ox).max(0));
+    let ch = (ef.bottom - ef.top).clamp(0, (wh - oy).max(0));
+    (cw > 40 && ch > 40).then_some((ww, wh, ox, oy, cw, ch))
+}
+
+/// 采样检测窗口客户区（跳过标题栏）是否已有实色画面，避免在刚还原未重绘或 DRM 黑屏时抓取空白帧
+fn scan_snap(buf: &[u8], stride_px: usize, ox: usize, oy: usize, cw: usize, ch: usize) -> (bool, bool) {
+    let (mut has_alpha, mut has_color) = (false, false);
+    let top = if ch > 100 { oy + (ch / 5).max(48).min(ch / 2) } else { oy };
+    let bot = if ch > 100 { oy + ch - (ch / 10).max(8) } else { oy + ch };
+    let left = ox + (cw / 10).min(16);
+    let right = ox + cw - (cw / 10).min(16);
+    let (w, h) = (right.saturating_sub(left).max(1), bot.saturating_sub(top).max(1));
+    for r in 0..12 {
+        let y = top + (r * 2 + 1) * h / 24;
+        for c in 0..12 {
+            let x = left + (c * 2 + 1) * w / 24;
+            let i = (y * stride_px + x) * 4;
+            if let Some(p) = buf.get(i..i + 4) {
+                has_alpha |= p[3] != 0;
+                has_color |= p[0] > 1 || p[1] > 1 || p[2] > 1;
+                if has_alpha && has_color { return (true, true); }
             }
         }
-        Ok(self.tex.is_some())
     }
-    fn wait(&mut self, g: &Gpu, ms: u64) -> Result<bool> {
-        let t = Instant::now();
-        while !self.poll(g)? {
-            if t.elapsed() > Duration::from_millis(ms) { return Ok(false); }
-            std::thread::sleep(Duration::from_millis(2));
+    (has_alpha, has_color)
+}
+
+fn rle_encode<'a>(rows: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut lits: Vec<[u8; 4]> = Vec::new();
+    let mut run_px = [0u8; 4];
+    let mut run_len = 0u32;
+    let flush_lits = |out: &mut Vec<u8>, lits: &mut Vec<[u8; 4]>| {
+        for chunk in lits.chunks(0x7FFF_FFFF) {
+            out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for p in chunk { out.extend_from_slice(p); }
         }
-        Ok(true)
+        lits.clear();
+    };
+    let flush_run = |out: &mut Vec<u8>, px: [u8; 4], n: &mut u32| {
+        while *n > 0 {
+            let k = (*n).min(0x7FFF_FFFF);
+            out.extend_from_slice(&(0x8000_0000 | k).to_le_bytes());
+            out.extend_from_slice(&px);
+            *n -= k;
+        }
+    };
+    for row in rows {
+        for p in row.chunks_exact(4) {
+            let px = [p[0], p[1], p[2], p[3]];
+            if run_len > 0 {
+                if px == run_px { run_len += 1; continue; }
+                flush_run(&mut out, run_px, &mut run_len);
+                lits.push(px);
+            } else if lits.last() == Some(&px) {
+                lits.pop();
+                if !lits.is_empty() { flush_lits(&mut out, &mut lits); }
+                run_px = px;
+                run_len = 2;
+            } else {
+                lits.push(px);
+            }
+        }
     }
+    if run_len > 0 { flush_run(&mut out, run_px, &mut run_len); }
+    if !lits.is_empty() { flush_lits(&mut out, &mut lits); }
+    out
+}
+
+fn rle_decode(rle: &[u8], expected: usize, out: &mut Vec<u8>) {
+    out.clear();
+    if out.capacity() < expected { out.reserve(expected - out.capacity()); }
+    let mut i = 0;
+    while i + 4 <= rle.len() {
+        let tag = u32::from_le_bytes(rle[i..i + 4].try_into().unwrap());
+        i += 4;
+        let n = (tag & 0x7FFF_FFFF) as usize;
+        if tag & 0x8000_0000 != 0 {
+            if i + 4 > rle.len() { break; }
+            let px = &rle[i..i + 4];
+            i += 4;
+            for _ in 0..n { out.extend_from_slice(px); }
+        } else {
+            let bytes = n.saturating_mul(4);
+            if i + bytes > rle.len() { break; }
+            out.extend_from_slice(&rle[i..i + bytes]);
+            i += bytes;
+        }
+    }
+    if out.len() < expected { out.resize(expected, 0); }
+}
+
+/// 把裁剪后的窗口画面无损 RLE 打包成缓存；只有压缩后仍超过阈值的大图才缩小一半以控制内存
+fn pack_pixels(buf: &[u8], stride_px: usize, ox: usize, oy: usize, cw: usize, ch: usize) -> ((i32, i32), Vec<u8>) {
+    let full = rle_encode((0..ch).map(|y| {
+        let s = ((oy + y) * stride_px + ox) * 4;
+        &buf[s..s + cw * 4]
+    }));
+    if full.len() <= CACHE_ONE_MAX || cw < 4 || ch < 4 {
+        return ((cw as i32, ch as i32), full);
+    }
+    drop(full);
+    let (tw, th) = ((cw / 2).max(1), (ch / 2).max(1));
+    let mut half = Vec::with_capacity(tw * th * 4);
+    for y in 0..th {
+        let (r0, r1) = ((oy + y * 2) * stride_px + ox, (oy + y * 2 + 1) * stride_px + ox);
+        for x in 0..tw {
+            let (i0, i1) = ((r0 + x * 2) * 4, (r1 + x * 2) * 4);
+            for k in 0..4 {
+                let s = buf[i0 + k] as u16 + buf[i0 + 4 + k] as u16 + buf[i1 + k] as u16 + buf[i1 + 4 + k] as u16;
+                half.push((s >> 2) as u8);
+            }
+        }
+    }
+    ((tw as i32, th as i32), rle_encode(half.chunks_exact(tw * 4)))
 }
 
 /// 自检：统计每帧间隔，并把画布（只含测试窗口的画面）隔几帧存成图片
@@ -635,6 +821,14 @@ fn plain(c: &Cmd) {
     match c { Cmd::Min(h, _) => tasks::minimize(*h), Cmd::Close(h, _) => tasks::close(*h), Cmd::Restore(h, _) => tasks::activate(*h), _ => {} }
 }
 
+fn settle_dwm() {
+    let t = Instant::now();
+    for _ in 0..4 {
+        unsafe { let _ = DwmFlush(); }
+        if t.elapsed() >= Duration::from_millis(20) { break; }
+    }
+}
+
 fn run(rx: Receiver<Cmd>) {
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
     let mut f = Fx { rx, gpu: None, next: None };
@@ -645,7 +839,7 @@ fn run(rx: Receiver<Cmd>) {
             // 覆盖层还在时要继续处理窗口消息，否则会拖慢系统广播
             None if f.gpu.is_some() => match f.rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(c) => c,
-                Err(RecvTimeoutError::Timeout) => { pump(); if idle.elapsed() > Duration::from_secs(4) { f.gpu = None; } continue; }
+                Err(RecvTimeoutError::Timeout) => { pump(); if idle.elapsed() > Duration::from_secs(45) { f.gpu = None; } continue; }
                 Err(_) => return,
             },
             None => match f.rx.recv() { Ok(c) => c, Err(_) => return },
@@ -683,21 +877,38 @@ impl Fx {
     fn radius(h: HWND) -> f32 { if unsafe { IsZoomed(h) }.as_bool() { 0.0 } else { 8.0 * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0 } }
 
     /// 沿神奇曲线走一遍；有新命令时立即跳到终点
-    fn genie(&mut self, cap: &mut Cap, h: HWND, mut b: Box4, s: Spot, rad: f32, back: bool) -> Result<()> {
-        let t0 = Instant::now();
-        let ms = if back { 400.0 } else { 430.0 } * 100.0 / SPEED.load(std::sync::atomic::Ordering::Relaxed).clamp(50, 200) as f32;
+    fn genie(&mut self, tex: &Tex, h: HWND, mut b: Box4, s: Spot, rad: f32, back: bool, show_first: bool) -> Result<()> {
+        let mut t0 = Instant::now();
+        let ms = if back { 360.0 } else { 380.0 } * 100.0 / SPEED.load(std::sync::atomic::Ordering::Relaxed).clamp(50, 200) as f32;
+        let mut first = true;
         loop {
             pump();
-            let k = (t0.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0);
+            let k = if first && show_first { 0.0 } else { (t0.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0) };
             let end = k >= 1.0 || self.busy();
             let g = self.gpu.as_ref().unwrap();
-            let _ = cap.poll(g);
             if back && !veiled(h) { mark_shy(h); return Ok(()); }
             if back { if let Some(n) = frame(h).filter(|_| there(h)) { b = n; } }
-            // 收起：由慢到快；展开：由快到慢
-            let t = if end { if back { 0.0 } else { 1.0 } } else if back { (1.0 - k).powf(1.6) } else { k.powf(1.25) };
-            g.draw(cap, (3, 100), 2.0, rad, 0.0, ((1.0 - t) / 0.08).min(1.0), |u, v| genie(b, s, t, u, v))?;
+            let t = if end { if back { 0.0 } else { 1.0 } } else if back { 1.0 - smooth(k) } else { smooth(k) };
+            let sync = if first && show_first { 0 } else { 1 };
+            g.draw(tex, (3, 100), 2.0, rad, 0.0, ((1.0 - t) / 0.08).min(1.0), sync, |u, v| genie(b, s, t, u, v))?;
+            if first && show_first { g.show(None); t0 = Instant::now(); }
+            first = false;
             if end { return Ok(()); }
+        }
+    }
+
+    fn snap_wait(&mut self, h: HWND) -> Result<Option<Tex>> {
+        let t = Instant::now();
+        loop {
+            match self.gpu.as_ref().unwrap().snap(h, false)? {
+                Grab::Ok(tex, _) => return Ok(Some(tex)),
+                Grab::Unsupported => return Ok(None),
+                Grab::Unready => {
+                    if t.elapsed() > Duration::from_millis(320) || !there(h) || !veiled(h) || self.busy() { return Ok(None); }
+                    pump();
+                    crate::sys::sleep_ms(6);
+                }
+            }
         }
     }
 
@@ -716,12 +927,12 @@ impl Fx {
         }
         let Some(b) = frame(h) else { return Ok(()) };
         let rad = Self::radius(h);
-        let g = self.gpu.as_ref().unwrap();
-        let mut cap = Cap::new(g, h)?;
-        if !cap.wait(g, 250)? || !quiet(h, true) { return Ok(()); }
+        let Grab::Ok(tex, cached) = self.gpu.as_ref().unwrap().snap(h, !matches!(c, Cmd::Close(..)))? else { return Ok(()) };
+        if !quiet(h, true) { return Ok(()); }
         let _q = Quiet(h);
         // 画面先垫在真窗口正下方，窗口消失的瞬间不会露出空档
-        g.draw(&cap, (3, 100), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v))?;
+        let g = self.gpu.as_ref().unwrap();
+        g.draw(&tex, (3, 100), 2.0, rad, 0.0, 1.0, 0, |u, v| genie(b, s, 0.0, u, v))?;
         if there(h) { g.show(Some(h)); }
         *done = true;
         plain(c);
@@ -734,13 +945,14 @@ impl Fx {
             if press && held() { free = Instant::now(); }
             if free.elapsed() > Duration::from_millis(1200) || t.elapsed() > Duration::from_secs(5) { return Ok(()); }
             if frame(h).is_some_and(|n| n != b) || self.busy() { return Ok(()); }
-            let g = self.gpu.as_ref().unwrap();
-            let _ = cap.poll(g);
             pump();
-            g.draw(&cap, (3, 100), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v))?;
+            crate::sys::sleep_ms(1);
+        }
+        if let Some(cached) = cached.filter(|_| unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }) {
+            cache_put(cached);
         }
         self.gpu.as_ref().unwrap().show(None);
-        self.genie(&mut cap, h, b, s, rad, false)
+        self.genie(&tex, h, b, s, rad, false, false)
     }
 
     fn appear(&mut self, c: &Cmd, h: HWND, s: Spot, done: &mut bool) -> Result<()> {
@@ -756,21 +968,21 @@ impl Fx {
         plain(c);
         let t = Instant::now();
         while !there(h) || frame(h).is_none() {
-            if t.elapsed() > Duration::from_millis(500) { return Ok(()); }
-            std::thread::sleep(Duration::from_millis(3));
+            if t.elapsed() > Duration::from_millis(500) || self.busy() { return Ok(()); }
+            crate::sys::sleep_ms(2);
         }
-        let g = self.gpu.as_ref().unwrap();
-        let mut cap = Cap::new(g, h)?;
-        if !cap.wait(g, 300)? { return Ok(()); }
         let Some(b) = frame(h) else { return Ok(()) };
-        let rad = Self::radius(h);
         if !veiled(h) { mark_shy(h); return Ok(()); }
-        g.draw(&cap, (3, 100), 2.0, rad, 0.0, 0.0, |u, v| genie(b, s, 1.0, u, v))?;
-        g.show(None);
-        self.genie(&mut cap, h, b, s, rad, true)?;
+        let cached = (!open).then(|| cache_take(h.0 as isize, (b.w().round() as i32, b.h().round() as i32))).flatten();
+        let tex = match cached {
+            Some(c) => self.gpu.as_ref().unwrap().upload(&c)?,
+            None => match self.snap_wait(h)? { Some(t) => t, None => return Ok(()) },
+        };
+        let rad = Self::radius(h);
+        self.genie(&tex, h, b, s, rad, true, true)?;
         drop(_f);
         // 等真窗口重新显示出来再撤掉覆盖层
-        unsafe { let _ = DwmFlush(); let _ = DwmFlush(); }
+        settle_dwm();
         Ok(())
     }
 
@@ -778,17 +990,16 @@ impl Fx {
         if !there(h) || layered(h) { return Ok(()); }
         let Some(b0) = frame(h) else { return Ok(()) };
         let zoomed = unsafe { IsZoomed(h) }.as_bool();
-        let g = self.gpu.as_ref().unwrap();
-        let mut cap = Cap::new(g, h)?;
+        // 刚点住标题栏时顺手先抓帧，等鼠标真开始拖动就能零延迟起晃
+        let Grab::Ok(tex, _) = self.gpu.as_ref().unwrap().snap(h, false)? else { return Ok(()) };
         // 等到确实在移动；只改大小的不处理
         let mut b = loop {
             if !moving(h) || self.busy() { return Ok(()); }
-            let _ = cap.poll(self.gpu.as_ref().unwrap());
             if let Some(n) = frame(h).filter(|n| *n != b0) {
                 if !zoomed && ((n.w() - b0.w()).abs() > 1.0 || (n.h() - b0.h()).abs() > 1.0) { return Ok(()); }
-                if cap.tex.is_some() { break n; }
+                break n;
             }
-            std::thread::sleep(Duration::from_millis(3));
+            crate::sys::sleep_ms(1);
         };
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
@@ -796,9 +1007,9 @@ impl Fx {
         let mut j = Jelly::new(b, grab);
         let soft = 22.0 * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0;
         let quieted = quiet(h, true).then(|| Quiet(h));
-        let paint = |g: &Gpu, cap: &Cap, j: &Jelly| g.draw(cap, (COLS * 2, ROWS * 2), soft, Self::radius(h), 0.28, 1.0, |u, v| j.pos(u, v));
+        let paint = |g: &Gpu, tex: &Tex, j: &Jelly| g.draw(tex, (COLS * 2, ROWS * 2), soft, Self::radius(h), 0.28, 1.0, 1, |u, v| j.pos(u, v));
         let g = self.gpu.as_ref().unwrap();
-        paint(g, &cap, &j)?;
+        paint(g, &tex, &j)?;
         // 不置顶，紧贴在被拖动的窗口上方：Dock 和顶栏仍在最上面
         g.show(Some(unsafe { GetWindow(h, GW_HWNDPREV) }.ok().filter(|p| unsafe { GetWindowLongW(*p, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 == 0).unwrap_or(HWND_TOP)));
         if !fade(h, true) { return Ok(()); }
@@ -809,19 +1020,18 @@ impl Fx {
             if !there(h) || self.busy() { break; }
             if let Some(n) = frame(h) { b = n; }
             let now = Instant::now();
-            let calm = j.step(b, (now - last).as_secs_f32());
+            let dt = (now - last).as_secs_f32();
             last = now;
+            let calm = j.step(b, dt);
             if moving(h) { free = None; } else {
                 let t = *free.get_or_insert(now);
                 if calm || t.elapsed() > Duration::from_millis(900) { break; }
             }
-            let g = self.gpu.as_ref().unwrap();
-            let _ = cap.poll(g);
-            paint(g, &cap, &j)?;
+            paint(self.gpu.as_ref().unwrap(), &tex, &j)?;
         }
         drop(fd);
         drop(quieted);
-        unsafe { let _ = DwmFlush(); let _ = DwmFlush(); }
+        settle_dwm();
         Ok(())
     }
 }
@@ -878,5 +1088,40 @@ mod tests {
         let mut j = Jelly::new(W, (0.0, 0.0));
         for _ in 0..200 { j.step(to, 0.2); }
         assert!((j.pos(0.0, 1.0).0 - to.l).abs() < 1.0);
+    }
+    #[test]
+    fn snap_crop_and_scan() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        assert_eq!(crop_bounds(r(100, 100, 900, 700), r(111, 100, 889, 689)), Some((800, 600, 11, 0, 778, 589)));
+        assert_eq!(crop_bounds(r(-13, 47, 3213, 1873), r(0, 60, 3200, 1860)), Some((3226, 1826, 13, 13, 3200, 1800)));
+        assert_eq!(crop_bounds(r(0, 0, 30, 30), r(0, 0, 30, 30)), None);
+
+        let mut buf = vec![0u8; 200 * 200 * 4];
+        // 仅顶部标题栏有像素、客户区仍全透明时应视为未就绪
+        for y in 0..40 { for x in 0..200 { let i = (y * 200 + x) * 4; buf[i..i + 4].copy_from_slice(&[240, 240, 240, 255]); } }
+        assert_eq!(scan_snap(&buf, 200, 0, 0, 200, 200), (false, false));
+        for p in buf.chunks_exact_mut(4) { p[3] = 255; }
+        assert_eq!(scan_snap(&buf, 200, 0, 0, 200, 200), (true, false));
+        for y in 80..120 { for x in 80..120 { buf[(y * 200 + x) * 4] = 200; } }
+        assert_eq!(scan_snap(&buf, 200, 0, 0, 200, 200), (true, true));
+    }
+    #[test]
+    fn snap_pack_scales_large_only() {
+        let mut small = vec![0u8; 100 * 60 * 4];
+        small[(10 * 100 + 20) * 4 + 1] = 123;
+        let (sz, rle) = pack_pixels(&small, 100, 10, 5, 80, 40);
+        let mut dec = vec![];
+        rle_decode(&rle, 80 * 40 * 4, &mut dec);
+        assert_eq!((sz, dec.len(), dec[(5 * 80 + 10) * 4 + 1]), ((80, 40), 80 * 40 * 4, 123));
+
+        // 高分屏常规大窗口（如 1800×1400）压缩后仍保留原生 1:1 清晰度
+        let mut ui = vec![0u8; 1800 * 1400 * 4];
+        for p in ui.chunks_exact_mut(4) { p.copy_from_slice(&[30, 30, 34, 255]); }
+        ui[(100 * 1800 + 200) * 4] = 210;
+        let (sz, rle) = pack_pixels(&ui, 1800, 0, 0, 1800, 1400);
+        assert_eq!(sz, (1800, 1400));
+        assert!(rle.len() < 1024);
+        rle_decode(&rle, 1800 * 1400 * 4, &mut dec);
+        assert_eq!(dec[(100 * 1800 + 200) * 4], 210);
     }
 }

@@ -561,6 +561,23 @@ fn from_cp(b: &[u8], cp: u32) -> String {
     }
 }
 
+/// 高精度睡眠（~0.5ms 粒度，避免系统默认的 15.6ms 时钟周期抖动动画）
+pub(crate) fn sleep_ms(ms: u32) {
+    if ms == 0 { return; }
+    use windows::Win32::System::Threading::*;
+    struct Timer(HANDLE);
+    impl Drop for Timer { fn drop(&mut self) { if !self.0.is_invalid() { unsafe { let _ = CloseHandle(self.0); } } } }
+    thread_local! {
+        static T: Timer = Timer(unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).unwrap_or_default() });
+    }
+    let ok = T.with(|t| unsafe {
+        if t.0.is_invalid() { return false; }
+        let due = -(ms as i64 * 10_000);
+        SetWaitableTimer(t.0, &due, 0, None, None, false).is_ok() && WaitForSingleObject(t.0, ms + 50) == WAIT_OBJECT_0
+    });
+    if !ok { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+}
+
 #[allow(dead_code)]
 fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as Interface>::IID; None }
 
