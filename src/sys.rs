@@ -336,18 +336,41 @@ pub fn set_radio(wifi: bool, on: bool) {
 pub struct Media { pub title: String, pub artist: String, pub playing: bool }
 
 fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
-    GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
+    GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok().and_then(|m| crate::media::pick_session(&m))
 }
 pub fn media() -> Option<Media> {
-    let s = session()?;
-    let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-    let m = Media { title: p.Title().unwrap_or_default().to_string(), artist: p.Artist().unwrap_or_default().to_string(), playing };
-    (!m.title.is_empty()).then_some(m)
+    if let Some(m) = crate::media::get(|n| Media { title: n.title.clone(), artist: n.artist.clone(), playing: n.playing }).filter(|m| m.playing) {
+        return Some(m);
+    }
+    let smtc = session().and_then(|s| {
+        let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        let m = Media { title: p.Title().unwrap_or_default().to_string(), artist: p.Artist().unwrap_or_default().to_string(), playing };
+        (!m.title.is_empty()).then_some(m)
+    });
+    if smtc.as_ref().is_some_and(|m| m.playing) { return smtc; }
+    crate::media::get(|n| Media { title: n.title.clone(), artist: n.artist.clone(), playing: n.playing }).or(smtc)
 }
 pub fn media_cmd(c: u8) {
-    let Some(s) = session() else { return };
-    let _ = match c { 0 => s.TrySkipPreviousAsync(), 1 => s.TryTogglePlayPauseAsync(), _ => s.TrySkipNextAsync() }.and_then(|o| o.join());
+    let s = session();
+    let cm_fallback = crate::media::get(|n| n.playing && n.app.to_lowercase().contains("cloudmusic")).unwrap_or(false)
+        && s.as_ref().and_then(|s| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok()) != Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    if cm_fallback || s.is_none() {
+        if let Some((hw, _)) = crate::media::cloudmusic_window() {
+            let cmd = match c { 0 => 12isize, 1 => 14, _ => 11 };
+            let mut r = 0usize;
+            let ok = unsafe { SendMessageTimeoutW(hw, WM_APPCOMMAND, WPARAM(hw.0 as usize), LPARAM(cmd << 16), SMTO_ABORTIFHUNG, 100, Some(&mut r)).0 != 0 && r != 0 };
+            if ok { return; }
+        }
+        if s.is_none() {
+            let vk = match c { 0 => VK_MEDIA_PREV_TRACK, 1 => VK_MEDIA_PLAY_PAUSE, _ => VK_MEDIA_NEXT_TRACK };
+            crate::tasks::keys(&[vk]);
+            return;
+        }
+    }
+    if let Some(s) = s {
+        let _ = match c { 0 => s.TrySkipPreviousAsync(), 1 => s.TryTogglePlayPauseAsync(), _ => s.TrySkipNextAsync() }.and_then(|o| o.join());
+    }
 }
 
 // ---------- 输入法 ----------

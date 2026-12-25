@@ -1,8 +1,9 @@
 //! 音乐律动：旁听系统正在播放的声音（回环采集），分成低音到高音五段，只算强弱，不保存也不传出任何声音。
 //! 只在需要显示音乐条时运行，停止后线程退出。
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Relaxed, SeqCst}};
 use std::time::{Duration, Instant};
-use windows::core::Result;
+use windows::core::{GUID, Result};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 
@@ -13,28 +14,40 @@ static RUN: AtomicBool = AtomicBool::new(false);
 static DEAF: AtomicBool = AtomicBool::new(false);
 static OUT: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
 
+const WAVE_PCM: u16 = 1;
+const WAVE_FLOAT: u16 = 3;
+const WAVE_EXTENSIBLE: u16 = 0xFFFE;
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const SUBTYPE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sample { Float32, Pcm16, Pcm24, Pcm32, Unknown }
+
 /// 开始或停止旁听
 pub fn want(on: bool) {
-    ON.store(on, Relaxed);
-    if on && !RUN.swap(true, Relaxed) {
+    ON.store(on, SeqCst);
+    if on && !RUN.swap(true, SeqCst) {
         let ok = std::thread::Builder::new().name("beat".into()).stack_size(256 * 1024).spawn(|| {
             unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-            while ON.load(Relaxed) {
-                let r = unsafe { listen() };
-                DEAF.store(r.is_err(), Relaxed);
-                put([0.0; N]);
-                // 输出设备换了马上重来；出错则隔一会儿再试
-                if r.is_err() { for _ in 0..20 { if ON.load(Relaxed) { std::thread::sleep(Duration::from_millis(100)); } } }
+            loop {
+                while ON.load(SeqCst) {
+                    let r = unsafe { listen() };
+                    DEAF.store(r.is_err(), SeqCst);
+                    put([0.0; N]);
+                    // 输出设备换了马上重来；出错则隔一会儿再试
+                    if r.is_err() { for _ in 0..20 { if ON.load(SeqCst) { std::thread::sleep(Duration::from_millis(100)); } } }
+                }
+                RUN.store(false, SeqCst);
+                if !(ON.load(SeqCst) && !RUN.swap(true, SeqCst)) { break; }
             }
-            RUN.store(false, Relaxed);
             unsafe { CoUninitialize(); }
         }).is_ok();
-        if !ok { RUN.store(false, Relaxed); DEAF.store(true, Relaxed); }
+        if !ok { RUN.store(false, SeqCst); DEAF.store(true, SeqCst); }
     }
 }
 fn put(v: [f32; N]) { for (o, x) in OUT.iter().zip(v) { o.store(x.to_bits(), Relaxed); } }
 /// 各段此刻的强弱 0..1；听不到时返回 None
-pub fn bands() -> Option<[f32; N]> { (!DEAF.load(Relaxed)).then(|| std::array::from_fn(|i| f32::from_bits(OUT[i].load(Relaxed)))) }
+pub fn bands() -> Option<[f32; N]> { (!DEAF.load(SeqCst)).then(|| std::array::from_fn(|i| f32::from_bits(OUT[i].load(Relaxed)))) }
 
 /// 带通滤波器（峰值增益为 1）
 struct Band { b: f32, a1: f32, a2: f32, x1: f32, x2: f32, y1: f32, y2: f32 }
@@ -75,14 +88,82 @@ impl Meter {
     }
 }
 
+unsafe fn sample_kind(f: *const WAVEFORMATEX) -> Sample {
+    let tag = (*f).wFormatTag;
+    let bits = (*f).wBitsPerSample;
+    let sub = if tag == WAVE_EXTENSIBLE && (*f).cbSize >= 22 {
+        Some((*(f as *const WAVEFORMATEXTENSIBLE)).SubFormat)
+    } else { None };
+    let is_float = tag == WAVE_FLOAT || sub == Some(SUBTYPE_FLOAT);
+    let is_pcm = tag == WAVE_PCM || sub == Some(SUBTYPE_PCM);
+    match (is_float, is_pcm, bits) {
+        (true, _, 32) => Sample::Float32,
+        (_, true, 16) => Sample::Pcm16,
+        (_, true, 24) => Sample::Pcm24,
+        (_, true, 32) => Sample::Pcm32,
+        _ => Sample::Unknown,
+    }
+}
+
+unsafe fn read_sample(p: *const u8, idx: usize, ch: usize, kind: Sample) -> f32 {
+    if ch == 0 { return 0.0; }
+    let sum: f32 = (0..ch).map(|k| {
+        let s = idx * ch + k;
+        match kind {
+            Sample::Float32 => (p as *const f32).add(s).read_unaligned(),
+            Sample::Pcm16 => (p as *const i16).add(s).read_unaligned() as f32 / 32768.0,
+            Sample::Pcm24 => {
+                let b = p.add(s * 3);
+                let v = ((b.read() as i32) << 8 | (b.add(1).read() as i32) << 16 | (b.add(2).read() as i32) << 24) >> 8;
+                v as f32 / 8388608.0
+            }
+            Sample::Pcm32 => (p as *const i32).add(s).read_unaligned() as f32 / 2147483648.0,
+            Sample::Unknown => 0.0,
+        }
+    }).sum();
+    sum / ch as f32
+}
+
+unsafe fn endpoint_id(d: &IMMDevice) -> Result<String> {
+    let p = d.GetId()?;
+    let s = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as _));
+    Ok(s)
+}
+
+unsafe fn endpoint_peak(d: &IMMDevice) -> f32 {
+    d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+        .ok()
+        .and_then(|m| m.GetPeakValue().ok())
+        .unwrap_or(0.0)
+}
+
+/// 优先默认媒体输出设备；若它无声而其他输出设备正在播放，切到正在播放的设备
+unsafe fn pick_device(en: &IMMDeviceEnumerator) -> Result<IMMDevice> {
+    let def = en.GetDefaultAudioEndpoint(eRender, eMultimedia)
+        .or_else(|_| en.GetDefaultAudioEndpoint(eRender, eConsole))?;
+    if endpoint_peak(&def) > 0.0005 { return Ok(def); }
+    if let Ok(all) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+        for i in 0..all.GetCount().unwrap_or(0) {
+            if let Ok(d) = all.Item(i) {
+                if endpoint_peak(&d) > 0.0005 { return Ok(d); }
+            }
+        }
+    }
+    Ok(def)
+}
+
 unsafe fn listen() -> Result<()> {
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let id = |d: &IMMDevice| d.GetId().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s });
-    let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
-    let me = id(&dev)?;
+    let dev = pick_device(&en)?;
+    let me = endpoint_id(&dev)?;
+    let def_id = || en.GetDefaultAudioEndpoint(eRender, eMultimedia)
+        .or_else(|_| en.GetDefaultAudioEndpoint(eRender, eConsole))
+        .and_then(|d| endpoint_id(&d));
+    let def = def_id().unwrap_or_else(|_| me.clone());
     let c: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let f = c.GetMixFormat()?;
-    let (ch, bits, rate) = ((*f).nChannels as usize, (*f).wBitsPerSample, (*f).nSamplesPerSec);
+    let (ch, rate, kind) = ((*f).nChannels as usize, (*f).nSamplesPerSec, sample_kind(f));
     let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000, 0, f, None);
     CoTaskMemFree(Some(f as _));
     r?;
@@ -90,25 +171,28 @@ unsafe fn listen() -> Result<()> {
     c.Start()?;
     let mut m = Meter::new(rate as f32);
     let (mut heard, mut check) = (Instant::now(), Instant::now());
-    while ON.load(Relaxed) {
+    while ON.load(SeqCst) {
         std::thread::sleep(Duration::from_millis(9));
         while cap.GetNextPacketSize()? > 0 {
             let (mut p, mut n, mut fl) = (std::ptr::null_mut(), 0u32, 0u32);
             cap.GetBuffer(&mut p, &mut n, &mut fl, None, None)?;
             let quiet = fl & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let mut active = false;
             for i in 0..n as usize {
-                // 混音格式几乎总是 32 位浮点；16 位的也认
-                let x = if quiet { 0.0 } else if bits == 32 { (0..ch).map(|k| (p as *const f32).add(i * ch + k).read_unaligned()).sum::<f32>() / ch as f32 } else if bits == 16 { (0..ch).map(|k| (p as *const i16).add(i * ch + k).read_unaligned() as f32 / 32768.0).sum::<f32>() / ch as f32 } else { 0.0 };
-                if let Some(v) = m.push(if x.is_finite() { x } else { 0.0 }) { put(v); }
+                let x = if quiet { 0.0 } else { read_sample(p as *const u8, i, ch, kind) };
+                let x = if x.is_finite() { x } else { 0.0 };
+                if x.abs() > 1e-5 { active = true; }
+                if let Some(v) = m.push(x) { put(v); }
             }
             cap.ReleaseBuffer(n)?;
-            if !quiet { heard = Instant::now(); }
+            if !quiet && active { heard = Instant::now(); }
         }
         if heard.elapsed() > Duration::from_millis(120) { put([0.0; N]); }
         if check.elapsed() > Duration::from_secs(2) {
             check = Instant::now();
-            // 换了默认输出设备：回到外层重新打开
-            if id(&en.GetDefaultAudioEndpoint(eRender, eConsole)?)? != me { break; }
+            // 换了默认输出设备，或者当前设备无声而别的设备在播放：回到外层重新打开
+            if def_id().is_ok_and(|d| d != def) { break; }
+            if heard.elapsed() > Duration::from_secs(2) && pick_device(&en).and_then(|d| endpoint_id(&d)).is_ok_and(|id| id != me) { break; }
         }
     }
     let _ = c.Stop();
@@ -133,6 +217,28 @@ mod tests {
             assert!(v[i] > 0.8 && v.iter().enumerate().all(|(k, x)| k == i || *x < 0.5), "{f}: {v:?}");
             // 停下来很快归零
             assert!(feed(&mut m, f, 0.0, 9600).iter().all(|x| *x < 0.02));
+        }
+    }
+    #[test]
+    fn decode_samples() {
+        unsafe {
+            let f32s = [0.5f32, -0.5f32];
+            assert!((read_sample(f32s.as_ptr() as *const u8, 0, 2, Sample::Float32) - 0.0).abs() < 1e-6);
+            let i16s = [16384i16, 16384i16];
+            assert!((read_sample(i16s.as_ptr() as *const u8, 0, 2, Sample::Pcm16) - 0.5).abs() < 1e-4);
+            let i24s: [u8; 3] = [0x00, 0x00, 0x40]; // +0.5 in 24-bit signed LE
+            assert!((read_sample(i24s.as_ptr(), 0, 1, Sample::Pcm24) - 0.5).abs() < 1e-4);
+            let i32s = [i32::MAX / 2];
+            assert!((read_sample(i32s.as_ptr() as *const u8, 0, 1, Sample::Pcm32) - 0.5).abs() < 1e-4);
+
+            let mut ex = WAVEFORMATEXTENSIBLE::default();
+            ex.Format.wFormatTag = WAVE_EXTENSIBLE;
+            ex.Format.wBitsPerSample = 32;
+            ex.Format.cbSize = 22;
+            ex.SubFormat = SUBTYPE_PCM;
+            assert_eq!(sample_kind(&ex.Format), Sample::Pcm32);
+            ex.SubFormat = SUBTYPE_FLOAT;
+            assert_eq!(sample_kind(&ex.Format), Sample::Float32);
         }
     }
 }

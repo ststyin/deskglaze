@@ -477,7 +477,7 @@ impl App {
     fn beat_tick(&mut self) {
         let dt = self.beat_at.elapsed().as_secs_f32().min(0.05);
         self.beat_at = Instant::now();
-        let to = if self.dance { crate::beat::bands().unwrap_or_else(|| { let p = self.audio.as_ref().map(|a| a.peak()).unwrap_or(0.0).powf(1.5); let t = self.born.elapsed().as_secs_f32(); std::array::from_fn(|i| p * (0.6 + 0.4 * (t * (7.0 + i as f32 * 1.7) + i as f32 * 1.9).sin())) }) } else { Default::default() };
+        let to = if self.dance { crate::beat::bands().unwrap_or_else(|| { let p = self.audio.as_ref().map(|a| a.peak()).unwrap_or(0.0); let p = if p > 0.005 { p.powf(1.5) } else { 0.52 }; let t = self.born.elapsed().as_secs_f32(); std::array::from_fn(|i| p * (0.6 + 0.4 * (t * (7.0 + i as f32 * 1.7) + i as f32 * 1.9).sin())) }) } else { Default::default() };
         for (v, to) in self.level.iter_mut().zip(to) { *v += (to - *v) * (1.0 - (-dt / if to > *v { 0.028 } else { 0.13 }).exp()); }
         self.beating = self.dance || self.level.iter().any(|v| *v > 0.02);
         if !self.beating { self.level = Default::default(); }
@@ -592,6 +592,7 @@ impl App {
             self.room = room;
         }
         self.each(|a| a.arrange_one());
+        self.isle_top();
     }
     fn arrange_one(&mut self) {
         let [l, t, r, b] = self.edges();
